@@ -129,6 +129,15 @@ class SimpleArc:
                 return raw
         return zlib.decompress(raw)
 
+    def peek_magic(self, entry: ArcEntry) -> bytes:
+        raw = self.data[entry.offset : entry.offset + entry.csize]
+        if entry.csize == entry.size and raw[:4] in (GMD_MAGIC, GFD_MAGIC, GUI_MAGIC, TEX_MAGIC):
+            return raw[:4]
+        try:
+            return zlib.decompressobj().decompress(raw, 4)
+        except zlib.error:
+            return raw[:4]
+
     @staticmethod
     def build(
         files: List[Tuple[str, int, bytes]],
@@ -389,6 +398,8 @@ def build_japanese_mod(
     mhxx_arcs = index_arcs(mhxx_native)
     mhgu_arcs = index_arcs(mhgu_native)
     partial_root = out_dir / "romfs" / "nativeNX" / "partial" / "mhxx_jp"
+    mhxx_arc_fonts: Dict[str, bytes] = {}
+    seen_jp_font_arcs: set[Path] = set()
 
     for key, gu_arc_paths in sorted(mhgu_arcs.items()):
         jp_arc_paths = mhxx_arcs.get(key)
@@ -403,15 +414,30 @@ def build_japanese_mod(
                 jp_arc = SimpleArc.open(jp_arc_path)
             except (OSError, ValueError, zlib.error):
                 continue
-            for je in jp_arc.entries:
+            record_fonts = include_fonts and jp_arc_path not in seen_jp_font_arcs
+            if record_fonts:
+                seen_jp_font_arcs.add(jp_arc_path)
+            # First peek all magics in this archive; if it contains any GUI\0 layout,
+            # copy all matching TEX\0 entries in the same archive so no UI/background
+            # texture referenced by a .gui blueprint is left behind.
+            entry_magics = [(je, jp_arc.peek_magic(je)) for je in jp_arc.entries]
+            arc_has_gui = include_gui and any(m[:4] == GUI_MAGIC for _, m in entry_magics)
+            for je, magic in entry_magics:
+                kind = is_text_or_font(je.name, magic, include_fonts=include_fonts, include_gui=include_gui)
+                if kind is None and arc_has_gui and magic[:4] == TEX_MAGIC:
+                    kind = "gui_tex"
+                if kind is None:
+                    continue
                 try:
                     jdata = jp_arc.read_entry(je)
                 except (OSError, zlib.error):
                     continue
-                kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
-                if kind is None:
-                    continue
-                jp_entries[canonicalize_lang_key(je.name)] = (je, jdata)
+                ek = canonicalize_lang_key(je.name)
+                jp_entries[ek] = (je, jdata)
+                if record_fonts and kind == "font":
+                    mhxx_arc_fonts[ek] = jdata
+                    if "." in ek:
+                        mhxx_arc_fonts[ek.rsplit(".", 1)[0]] = jdata
 
         for gu_arc_path in gu_arc_paths:
             stats.archives_scanned += 1
@@ -434,16 +460,14 @@ def build_japanese_mod(
                 matched = jp_entries.get(ekey)
                 if matched is None:
                     # Track GU-only GMD files (e.g. region-specific event quests) for reporting.
-                    try:
-                        gdata = gu_arc.read_entry(ge)
-                    except (OSError, zlib.error):
-                        continue
-                    if gdata[:4] == GMD_MAGIC:
+                    if gu_arc.peek_magic(ge)[:4] == GMD_MAGIC:
                         stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
                     continue
 
                 _je, jdata = matched
                 kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
+                if kind is None and include_gui and jdata[:4] == TEX_MAGIC:
+                    kind = "gui_tex"
                 if kind == "gmd":
                     stats.gmd_entries_copied += 1
                 elif kind == "font":
@@ -484,30 +508,6 @@ def build_japanese_mod(
             shutil.copy2(jp_path, dest)
 
     if include_fonts:
-        # Collect font entries packed inside MHXX .arc files (keyed without extension,
-        # because MT Framework archive entries omit .gfd/.tex suffixes).
-        # This bridges MHGU loose fonts (e.g. eng/GUI/02_common/font/font_festa.gfd)
-        # that MHXX packs inside nativeNX/arc/resident.arc.
-        mhxx_arc_fonts: Dict[str, bytes] = {}
-        for jp_paths in mhxx_arcs.values():
-            for jp_arc_path in jp_paths:
-                try:
-                    jp_arc = SimpleArc.open(jp_arc_path)
-                except (OSError, ValueError, zlib.error):
-                    continue
-                for je in jp_arc.entries:
-                    jlow = je.name.replace("\\", "/").lower()
-                    if not any(h in jlow for h in FONT_NAME_HINTS) or "button_" in jlow:
-                        continue
-                    try:
-                        jdata = jp_arc.read_entry(je)
-                    except (OSError, zlib.error):
-                        continue
-                    k = canonicalize_lang_key(je.name)
-                    mhxx_arc_fonts[k] = jdata
-                    # Also index without extension if present.
-                    if "." in k:
-                        mhxx_arc_fonts[k.rsplit(".", 1)[0]] = jdata
 
         mhxx_loose_fonts = index_loose_files(mhxx_native, (".gfd", ".tex"))
         mhgu_loose_fonts = index_loose_files(mhgu_native, (".gfd", ".tex"))

@@ -69,9 +69,9 @@ ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
 # Language directory segments (eng\..., jpn\...) and suffixes (_eng, _jpn) in MT Framework paths.
-LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en)(?=/)", re.IGNORECASE)
+LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en)/", re.IGNORECASE)
 LANG_SUFFIX_RE = re.compile(r"_(?:jpn|eng|jp|en)(?=$|[/.])", re.IGNORECASE)
-OTHER_LANG_RE = re.compile(r"(?:^|/)(?:fre|ger|ita|spa|kor|cht|chs)/|_(?:fre|ger|ita|spa|kor|cht|chs)(?=$|[/.])", re.IGNORECASE)
+OTHER_LANG_RE = re.compile(r"(?:^|/)(?:fre|ger|ita|spa|kor|cht|chs|cht2|chs2)/|_(?:fre|ger|ita|spa|kor|cht|chs)(?=$|[/.])", re.IGNORECASE)
 
 # Fallback resource type hashes only when checking names if magic is wrapped.
 FONT_NAME_HINTS = ("font", "fnt", "gfd")
@@ -156,7 +156,7 @@ class SimpleArc:
 def canonicalize_lang_key(path_str: str) -> str:
     """Normalize jpn/eng directory segments and _jpn/_eng suffixes for cross-region matching."""
     norm = path_str.replace("\\", "/").lower()
-    norm = LANG_DIR_RE.sub(lambda m: m.group(1) + "<lang>", norm)
+    norm = LANG_DIR_RE.sub(lambda m: m.group(1), norm)
     norm = LANG_SUFFIX_RE.sub("_<lang>", norm)
     return norm
 

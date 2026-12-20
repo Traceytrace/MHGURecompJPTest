@@ -304,21 +304,24 @@ def _is_eng_path(rel: str) -> bool:
     return bool(re.search(r"(^|/)eng?/|_(?:eng|en)(?=$|[/.])", low))
 
 
-def index_arcs(native_nx: Path) -> Dict[str, Path]:
-    """Map canonical language-agnostic relative path -> full .arc path.
+def index_arcs(native_nx: Path) -> Dict[str, List[Path]]:
+    """Map canonical language-agnostic relative path -> all matching .arc paths.
 
-    When both an unsuffixed archive (arc/resident.arc) and an English one
-    (eng/arc/resident_eng.arc) exist, prefer the English one so it gets patched.
+    MHGU splits shared resources (like fonts in arc/resident.arc) and localized
+    text (in eng/arc/resident_eng.arc) across separate archives that share the
+    same canonical key as MHXX's single arc/resident.arc. Keeping all matching
+    paths ensures both get patched instead of dropping the font archive.
     """
-    mapping: Dict[str, Path] = {}
+    mapping: Dict[str, List[Path]] = {}
     for arc_path in sorted(native_nx.rglob("*.arc")):
         rel = arc_path.relative_to(native_nx).as_posix()
         if is_other_eu_lang(rel):
             continue
         key = canonicalize_lang_key(rel)
-        prev = mapping.get(key)
-        if prev is None or (_is_eng_path(rel) and not _is_eng_path(prev.relative_to(native_nx).as_posix())):
-            mapping[key] = arc_path
+        mapping.setdefault(key, []).append(arc_path)
+    # Put English-specific archives last only for deterministic ordering; keep all.
+    for paths in mapping.values():
+        paths.sort(key=lambda ap: (1 if _is_eng_path(ap.relative_to(native_nx).as_posix()) else 0, str(ap)))
     return mapping
 
 
@@ -369,72 +372,78 @@ def build_japanese_mod(
     mhgu_arcs = index_arcs(mhgu_native)
     partial_root = out_dir / "romfs" / "nativeNX" / "partial" / "mhxx_jp"
 
-    for key, gu_arc_path in sorted(mhgu_arcs.items()):
-        stats.archives_scanned += 1
-        jp_arc_path = mhxx_arcs.get(key)
-        if jp_arc_path is None:
-            continue
-        stats.archives_matched += 1
-
-        try:
-            gu_arc = SimpleArc.open(gu_arc_path)
-            jp_arc = SimpleArc.open(jp_arc_path)
-        except (OSError, ValueError, zlib.error):
+    for key, gu_arc_paths in sorted(mhgu_arcs.items()):
+        jp_arc_paths = mhxx_arcs.get(key)
+        if not jp_arc_paths:
+            stats.archives_scanned += len(gu_arc_paths)
             continue
 
-        # Build canonical lookup of MHXX entries.
+        # Merge canonical lookup across all MHXX arcs sharing this key (usually 1).
         jp_entries: Dict[str, Tuple[ArcEntry, bytes]] = {}
-        for je in jp_arc.entries:
+        for jp_arc_path in jp_arc_paths:
             try:
-                jdata = jp_arc.read_entry(je)
-            except (OSError, zlib.error):
+                jp_arc = SimpleArc.open(jp_arc_path)
+            except (OSError, ValueError, zlib.error):
                 continue
-            kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts)
-            if kind is None:
-                continue
-            jp_entries[canonicalize_lang_key(je.name)] = (je, jdata)
-
-        if not jp_entries:
-            continue
-
-        out_entries: List[Tuple[str, int, bytes]] = []
-        rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
-
-        for ge in gu_arc.entries:
-            if is_other_eu_lang(ge.name):
-                continue
-            ekey = canonicalize_lang_key(ge.name)
-            matched = jp_entries.get(ekey)
-            if matched is None:
-                # Track GU-only GMD files (e.g. region-specific event quests) for reporting.
+            for je in jp_arc.entries:
                 try:
-                    gdata = gu_arc.read_entry(ge)
+                    jdata = jp_arc.read_entry(je)
                 except (OSError, zlib.error):
                     continue
-                if gdata[:4] == GMD_MAGIC:
-                    stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
+                kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts)
+                if kind is None:
+                    continue
+                jp_entries[canonicalize_lang_key(je.name)] = (je, jdata)
+
+        for gu_arc_path in gu_arc_paths:
+            stats.archives_scanned += 1
+            stats.archives_matched += 1
+            if not jp_entries:
                 continue
 
-            _je, jdata = matched
-            kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts)
-            if kind == "gmd":
-                stats.gmd_entries_copied += 1
-            elif kind == "font":
-                stats.font_entries_copied += 1
-            out_entries.append((ge.name, ge.type_hash, jdata))
+            try:
+                gu_arc = SimpleArc.open(gu_arc_path)
+            except (OSError, ValueError, zlib.error):
+                continue
 
-        if not out_entries:
-            continue
+            out_entries: List[Tuple[str, int, bytes]] = []
+            rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
 
-        stats.archives_written += 1
-        stats.output_arcs.append(rel_gu)
+            for ge in gu_arc.entries:
+                if is_other_eu_lang(ge.name):
+                    continue
+                ekey = canonicalize_lang_key(ge.name)
+                matched = jp_entries.get(ekey)
+                if matched is None:
+                    # Track GU-only GMD files (e.g. region-specific event quests) for reporting.
+                    try:
+                        gdata = gu_arc.read_entry(ge)
+                    except (OSError, zlib.error):
+                        continue
+                    if gdata[:4] == GMD_MAGIC:
+                        stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
+                    continue
 
-        if not dry_run:
-            flags = gu_arc.entries[0].flags if gu_arc.entries else 0x40000000
-            arc_bytes = SimpleArc.build(out_entries, version=gu_arc.version, flags=flags)
-            dest = partial_root / rel_gu
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(arc_bytes)
+                _je, jdata = matched
+                kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts)
+                if kind == "gmd":
+                    stats.gmd_entries_copied += 1
+                elif kind == "font":
+                    stats.font_entries_copied += 1
+                out_entries.append((ge.name, ge.type_hash, jdata))
+
+            if not out_entries:
+                continue
+
+            stats.archives_written += 1
+            stats.output_arcs.append(rel_gu)
+
+            if not dry_run:
+                flags = gu_arc.entries[0].flags if gu_arc.entries else 0x40000000
+                arc_bytes = SimpleArc.build(out_entries, version=gu_arc.version, flags=flags)
+                dest = partial_root / rel_gu
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(arc_bytes)
 
     # Loose .gmd message tables and .gfd fonts (most UI/menu/quest/dialogue text in MHGU lives here, not in .arc).
     loose_root = out_dir / "romfs" / "nativeNX"

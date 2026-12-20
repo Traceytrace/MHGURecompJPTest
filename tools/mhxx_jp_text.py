@@ -205,11 +205,75 @@ def is_text_or_font(
         if any(hint in lower for hint in FONT_NAME_HINTS) and "button_" not in lower:
             return "font"
     if include_gui:
-        if magic == GUI_MAGIC and any(hint in lower for hint in DIALOG_GUI_HINTS):
+        if magic == GUI_MAGIC:
             return "gui"
-        if magic == TEX_MAGIC and "hd_window" in lower:
+        if magic == TEX_MAGIC and any(hint in lower for hint in GUI_TEX_HINTS):
             return "gui_tex"
     return None
+
+
+
+
+def rewrite_gui_add_eng(data: bytes, prefix: bytes = b"eng\\") -> bytes:
+    """Universally patch an MT Framework GUI\0 v2.15 binary to prefix internal GUI\\
+    resource paths with eng\\ without shifting any existing offsets.
+
+    Appends b"eng\\GUI\\...\0" strings to the end of the string table, repoints the
+    exact u32 resource-table offsets inside [res_start, str_base), and updates file_size @ 0x08.
+    """
+    if len(data) < 0x120 or data[:4] != GUI_MAGIC:
+        return data
+    str_base = struct.unpack_from("<I", data, 0x104)[0]
+    if not (0x120 < str_base < len(data)):
+        # Fallback: locate the first header pointer into the tail string table.
+        str_base = 0
+        for off in range(0xC0, 0x120, 4):
+            cand = struct.unpack_from("<I", data, off)[0]
+            if 0x120 < cand < len(data) and data.find(b"GUI\\", cand) != -1:
+                str_base = cand
+                break
+        if str_base == 0:
+            return data
+
+    # Narrow scan to the Resource table [res_start, str_base) when 0x0fc holds a valid start.
+    res_start = struct.unpack_from("<I", data, 0xFC)[0]
+    if not (0x120 <= res_start < str_base):
+        res_start = 0x120
+
+    # Find every null-terminated string in data[str_base:] that starts with b"GUI\".
+    replacements: Dict[int, int] = {}
+    buf = bytearray(data)
+    pos = str_base
+    orig_len = len(data)
+    while pos < orig_len:
+        end = data.find(b"\x00", pos)
+        if end == -1:
+            break
+        s = data[pos:end]
+        if s.startswith(b"GUI\\") and not s.startswith(prefix + b"GUI\\"):
+            old_rel = pos - str_base
+            new_rel = len(buf) - str_base
+            buf.extend(prefix + s + b"\x00")
+            replacements[old_rel] = new_rel
+        pos = end + 1
+
+    if not replacements:
+        return data
+
+    # Repoint matching u32 relative offsets in the resource table.
+    patched = 0
+    for off in range(res_start, str_base - 3, 4):
+        val = struct.unpack_from("<I", buf, off)[0]
+        if val in replacements:
+            struct.pack_into("<I", buf, off, replacements[val])
+            patched += 1
+
+    if patched == 0:
+        return data
+
+    # Update total file size at offset 0x08.
+    struct.pack_into("<I", buf, 0x08, len(buf))
+    return bytes(buf)
 
 
 def find_extractor() -> Tuple[str, str]:
@@ -503,7 +567,14 @@ def build_japanese_mod(
                     stats.gui_entries_copied += 1
                 elif kind == "gui_tex":
                     stats.gui_tex_entries_copied += 1
-                out_entries.append((ge.name, ge.type_hash, jdata))
+                write_data = jdata
+                if (
+                    kind == "gui"
+                    and ge.name.replace("\\", "/").lower().startswith("eng/")
+                    and not je.name.replace("\\", "/").lower().startswith("eng/")
+                ):
+                    write_data = rewrite_gui_add_eng(jdata, b"eng\\")
+                out_entries.append((ge.name, ge.type_hash, write_data))
                 # MHXX .gui files store unprefixed paths (e.g. GUI\99_texture\...)
                 # while MHGU entries have eng\ prefixed (eng\GUI\99_texture\...).
                 # arcmerge.c natively appends extra entries, so also emit the JP
@@ -593,7 +664,10 @@ def build_japanese_mod(
             if not dry_run:
                 dest = loose_root / rel_gu
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(jp_path, dest)
+                if rel_gu.lower().startswith("eng/") and rel_gu.lower().endswith(".gui"):
+                    dest.write_bytes(rewrite_gui_add_eng(jp_path.read_bytes(), b"eng\\"))
+                else:
+                    shutil.copy2(jp_path, dest)
         mhxx_loose_ui_tex = mhxx_buckets[".tex"]
         mhgu_loose_ui_tex = mhgu_buckets[".tex"]
         for key, gu_path in sorted(mhgu_loose_ui_tex.items()):

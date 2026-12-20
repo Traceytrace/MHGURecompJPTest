@@ -1,1 +1,68 @@
+name: Build JP Updater Release
 
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxkbcommon-dev libwayland-dev libdbus-1-dev libdrm-dev libgbm-dev libegl-dev \
+            libgl-dev libasound2-dev libpulse-dev libudev-dev
+
+      - name: Install SDL3
+        run: |
+          if pkg-config --exists sdl3; then
+            echo "SDL3 already installed"
+          else
+            git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git /tmp/SDL
+            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF
+            cmake --build /tmp/SDL/build
+            sudo cmake --install /tmp/SDL/build
+            sudo ldconfig
+          fi
+
+      - name: Build mhgurecomp-updater
+        run: |
+          mkdir -p dist/tools
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          gcc -O2 -Wall -DMHGU_VERSION="\"${VERSION}\"" \
+            updater/updater.c updater/archive.c updater/http.c updater/json.c updater/sha256.c \
+            -o dist/mhgurecomp-updater \
+            $(pkg-config --cflags --libs sdl3) -lz -ldl -lm
+          cp tools/mhxx_jp_text.py tools/mtarc.py dist/tools/
+          chmod +x dist/mhgurecomp-updater dist/tools/mhxx_jp_text.py
+
+      - name: Package tar.gz
+        run: |
+          tar -czf MHGURecomp-JP-updater-linux-x86_64.tar.gz -C dist .
+          ls -lh MHGURecomp-JP-updater-linux-x86_64.tar.gz
+
+      - name: Upload tar.gz artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHGURecomp-JP-updater-linux-x86_64
+          path: MHGURecomp-JP-updater-linux-x86_64.tar.gz
+
+      - name: Attach tar.gz to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MHGURecomp-JP-updater-linux-x86_64.tar.gz

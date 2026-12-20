@@ -213,19 +213,37 @@ def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: st
     if not ncas:
         raise RuntimeError(f"No .nca files found inside {nsp_path}")
 
+    # Pick up any ES Ticket (.tik) inside the NSP for titlekey-encrypted eShop NCAs.
+    tik_files = sorted(pfs_dir.glob("*.tik"))
+    tik_args: List[str] = []
+    if tool_name == "nstool" and tik_files:
+        tik_data = tik_files[0].read_bytes()
+        # Standard Switch common ES Ticket v2 layout: signature type u32 + sig, RightsId/titlekey.
+        if len(tik_data) >= 0x2B0:
+            rights_id = tik_data[0x2A0:0x2B0].hex()
+            enc_titlekey = tik_data[0x180:0x190].hex()
+            tkeys_file = work_dir / f"{label}_title.keys"
+            tkeys_file.write_text(f"{rights_id} = {enc_titlekey}\n", encoding="utf-8")
+            tik_args = ["--titlekey", enc_titlekey]
+            print(f"[extract] found ticket {tik_files[0].name} (rights_id={rights_id})")
+
     # Try largest NCAs first (Program NCA holds RomFS).
     for nca in ncas:
         if nca.name.endswith(".cnmt.nca"):
             continue
         print(f"[extract] trying NCA {nca.name} ({nca.stat().st_size / (1024**3):.2f} GiB)")
         if tool_name == "nstool":
-            cmd = [tool_exe, "-k", str(keys_path), "--romfs", str(romfs_dir), str(nca)]
+            cmd = [tool_exe, "-k", str(keys_path)] + tik_args + ["-x", "/romfs/", str(romfs_dir), str(nca)]
         else:
             cmd = [tool_exe, "-k", str(keys_path), "-t", "nca", f"--romfsdir={romfs_dir}", str(nca)]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode == 0 and any(romfs_dir.iterdir()):
             print(f"[extract] extracted RomFS from {nca.name} -> {romfs_dir}")
             return romfs_dir
+        err_txt = (res.stderr or res.stdout).decode("utf-8", "replace").strip()
+        if err_txt:
+            last_lines = "\n".join(err_txt.splitlines()[-6:])
+            print(f"[extract] {nca.name} failed (rc={res.returncode}):\n{last_lines}")
 
     raise RuntimeError(f"Could not extract RomFS from any NCA inside {nsp_path}")
 
@@ -421,7 +439,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 work_dir = args.work_dir
                 work_dir.mkdir(parents=True, exist_ok=True)
             else:
-                temp_ctx = tempfile.TemporaryDirectory(prefix="mhxx_jp_")
+                tmp_parent = args.out.resolve().parent
+                tmp_parent.mkdir(parents=True, exist_ok=True)
+                temp_ctx = tempfile.TemporaryDirectory(prefix=".mhxx_jp_", dir=tmp_parent)
                 work_dir = Path(temp_ctx.name)
             mhxx_romfs = extract_nsp_romfs(args.nsp, args.keys, work_dir, "base")
             if args.update_nsp is not None:

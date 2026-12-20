@@ -66,6 +66,8 @@ ARC_MAGIC = b"ARC\0"
 GMD_MAGIC = b"GMD\0"
 GFD_MAGIC = b"GFD\0"
 GUI_MAGIC = b"GUI\0"
+TEX_MAGIC = b"TEX\0"
+GUI_TEX_HINTS = ("gui/",)
 ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
@@ -174,18 +176,21 @@ def is_text_or_font(
     include_fonts: bool,
     include_gui: bool = True,
 ) -> Optional[str]:
-    """Classify an archive entry as 'gmd', 'font', 'gui', or None."""
+    """Classify an archive entry as 'gmd', 'font', 'gui', 'gui_tex', or None."""
     magic = payload[:4]
     if magic == GMD_MAGIC:
         return "gmd"
-    if include_gui and magic == GUI_MAGIC:
-        return "gui"
+    lower = entry_name.replace("\\", "/").lower()
     if include_fonts:
         if magic == GFD_MAGIC:
             return "font"
-        lower = entry_name.replace("\\", "/").lower()
         if any(hint in lower for hint in FONT_NAME_HINTS) and "button_" not in lower:
             return "font"
+    if include_gui:
+        if magic == GUI_MAGIC:
+            return "gui"
+        if magic == TEX_MAGIC and any(hint in lower for hint in GUI_TEX_HINTS):
+            return "gui_tex"
     return None
 
 
@@ -355,9 +360,11 @@ class BuildStats:
     gmd_entries_copied: int = 0
     font_entries_copied: int = 0
     gui_entries_copied: int = 0
+    gui_tex_entries_copied: int = 0
     loose_gmd_copied: int = 0
     loose_font_copied: int = 0
     loose_gui_copied: int = 0
+    loose_gui_tex_copied: int = 0
     unmatched_gu_gmd: List[str] = field(default_factory=list)
     output_arcs: List[str] = field(default_factory=list)
 
@@ -443,6 +450,8 @@ def build_japanese_mod(
                     stats.font_entries_copied += 1
                 elif kind == "gui":
                     stats.gui_entries_copied += 1
+                elif kind == "gui_tex":
+                    stats.gui_tex_entries_copied += 1
                 out_entries.append((ge.name, ge.type_hash, jdata))
 
             if not out_entries:
@@ -540,6 +549,23 @@ def build_japanese_mod(
                 dest = loose_root / rel_gu
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(jp_path, dest)
+        mhxx_loose_ui_tex = index_loose_files(mhxx_native, (".tex",))
+        mhgu_loose_ui_tex = index_loose_files(mhgu_native, (".tex",))
+        for key, gu_path in sorted(mhgu_loose_ui_tex.items()):
+            rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+            low = rel_gu.lower()
+            if not any(hint in low for hint in GUI_TEX_HINTS):
+                continue
+            if any(h in low for h in FONT_NAME_HINTS) and "button_" not in low:
+                continue
+            jp_path = mhxx_loose_ui_tex.get(key)
+            if jp_path is None:
+                continue
+            stats.loose_gui_tex_copied += 1
+            if not dry_run:
+                dest = loose_root / rel_gu
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(jp_path, dest)
 
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -554,9 +580,11 @@ def build_japanese_mod(
             "gmd_entries_copied": stats.gmd_entries_copied,
             "font_entries_copied": stats.font_entries_copied,
             "gui_entries_copied": stats.gui_entries_copied,
+            "gui_tex_entries_copied": stats.gui_tex_entries_copied,
             "loose_gmd_copied": stats.loose_gmd_copied,
             "loose_font_copied": stats.loose_font_copied,
             "loose_gui_copied": stats.loose_gui_copied,
+            "loose_gui_tex_copied": stats.loose_gui_tex_copied,
             "unmatched_gu_gmd_count": len(stats.unmatched_gu_gmd),
             "unmatched_gu_gmd": stats.unmatched_gu_gmd,
             "output_arcs": stats.output_arcs,
@@ -599,7 +627,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--no-gui",
         action="store_true",
-        help="Skip .gui dialog/window layout extraction",
+        help="Skip .gui dialog/window layouts and matching gui/ textures",
     )
     p.add_argument(
         "--work-dir",
@@ -649,7 +677,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[{mode}] scanned {stats.archives_scanned} MHGU arcs | "
             f"matched {stats.archives_matched} | wrote {stats.archives_written} partial arcs | "
             f"{stats.gmd_entries_copied} arc GMD | {stats.loose_gmd_copied} loose GMD | "
-            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | {stats.gui_entries_copied} arc GUI | {stats.loose_gui_copied} loose GUI | "
+            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | {stats.gui_entries_copied} arc GUI | {stats.loose_gui_copied} loose GUI | {stats.gui_tex_entries_copied} arc GUI tex | {stats.loose_gui_tex_copied} loose GUI tex | "
             f"{len(stats.unmatched_gu_gmd)} GU-only GMD fallbacks"
         )
         if not args.dry_run:

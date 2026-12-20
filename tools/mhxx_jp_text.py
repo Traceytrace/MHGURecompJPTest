@@ -67,6 +67,16 @@ GMD_MAGIC = b"GMD\0"
 GFD_MAGIC = b"GFD\0"
 GUI_MAGIC = b"GUI\0"
 TEX_MAGIC = b"TEX\0"
+# Only rGUIMessage (0x242bb29a) entries are real localized text tables.
+# Binary gameplay tables (table\itemData, table\skillData, table\researchReinforce,
+# table\itemCategoryTypeData, otomo\support\spt_act_base, etc.) can also begin
+# with GMD\0 magic and must never be copied over MHGU data tables.
+GMD_TYPE_HASH = 0x242BB29A
+# MHXX's shop_preview .gui (36,848B) is 25% smaller than MHGU's (49,176B) and
+# crashes the smithy weapon list (guest crash in __tree_balance_after_insert).
+# Skip only shop_preview so all other shop_ .gui layouts and all EqShop/ItemShop/LbShop
+# .gmd text tables in eng/arc/village/common_eng.arc stay Japanese.
+COMMON_ENG_SKIP_SUBSTRINGS = ("shop_preview",)
 GUI_TEX_HINTS = ("gui/",)
 DIALOG_GUI_HINTS = (
     "window_dialog",
@@ -193,10 +203,13 @@ def is_text_or_font(
     payload: bytes,
     include_fonts: bool,
     include_gui: bool = True,
+    type_hash: Optional[int] = None,
 ) -> Optional[str]:
     """Classify an archive entry as 'gmd', 'font', 'gui', 'gui_tex', or None."""
     magic = payload[:4]
     if magic == GMD_MAGIC:
+        if type_hash is not None and type_hash != GMD_TYPE_HASH:
+            return None
         return "gmd"
     lower = entry_name.replace("\\", "/").lower()
     if include_fonts:
@@ -494,7 +507,17 @@ def build_japanese_mod(
     mhgu_arcs = index_arcs(mhgu_native)
     partial_root = out_dir / "romfs" / "nativeNX" / "partial" / "mhxx_jp"
     mhxx_arc_fonts: Dict[str, bytes] = {}
+    mhxx_arc_gmd: Dict[str, Tuple[ArcEntry, bytes]] = {}
     seen_jp_font_arcs: set[Path] = set()
+    # Pre-index loose files once so cross-archive GMD fallbacks (e.g. table/weapon00MsgData_jpn.gmd)
+    # are available while building partial arcs.
+    _loose_exts = (".gmd", ".gfd", ".tex", ".gui")
+    mhxx_buckets = index_loose_by_ext(mhxx_native, _loose_exts)
+    mhgu_buckets = index_loose_by_ext(mhgu_native, _loose_exts)
+    mhxx_loose_gmd = mhxx_buckets[".gmd"]
+    mhgu_loose_gmd = mhgu_buckets[".gmd"]
+    # Track partial archives with unmatched real GMD entries for cross-archive fallback pass.
+    pending_cross_arc_gmd: Dict[Path, Tuple[int, int, List[Tuple[str, int, bytes]], List[ArcEntry]]] = {}
 
     total_keys = len(mhgu_arcs)
     for idx, (key, gu_arc_paths) in enumerate(sorted(mhgu_arcs.items()), 1):
@@ -521,7 +544,7 @@ def build_japanese_mod(
             entry_magics = [(je, jp_arc.peek_magic(je)) for je in jp_arc.entries]
             arc_has_gui = False
             for je, magic in entry_magics:
-                kind = is_text_or_font(je.name, magic, include_fonts=include_fonts, include_gui=include_gui)
+                kind = is_text_or_font(je.name, magic, include_fonts=include_fonts, include_gui=include_gui, type_hash=je.type_hash)
                 if kind is None and arc_has_gui and magic[:4] == TEX_MAGIC:
                     kind = "gui_tex"
                 if kind is None:
@@ -532,6 +555,8 @@ def build_japanese_mod(
                     continue
                 ek = canonicalize_lang_key(je.name)
                 jp_entries[ek] = (je, jdata)
+                if kind == "gmd" and je.type_hash == GMD_TYPE_HASH:
+                    mhxx_arc_gmd[ek] = (je, jdata)
                 if record_fonts and kind == "font":
                     mhxx_arc_fonts[ek] = jdata
                     if "." in ek:
@@ -540,8 +565,8 @@ def build_japanese_mod(
         for gu_arc_path in gu_arc_paths:
             stats.archives_scanned += 1
             stats.archives_matched += 1
-            if not jp_entries:
-                continue
+            # Even if jp_entries is empty, still scan gu_arc for real 0x242bb29a GMD entries
+            # so cross-archive GMD fallback can fill them from other MHXX archives or loose .gmd files.
 
             try:
                 gu_arc = SimpleArc.open(gu_arc_path)
@@ -549,21 +574,28 @@ def build_japanese_mod(
                 continue
 
             out_entries: List[Tuple[str, int, bytes]] = []
+            missed_gmd_entries: List[ArcEntry] = []
             rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
+            is_common_eng = rel_gu.lower().endswith("eng/arc/village/common_eng.arc")
 
             for ge in gu_arc.entries:
                 if is_other_eu_lang(ge.name):
                     continue
+                if is_common_eng and any(h in ge.name.lower() for h in COMMON_ENG_SKIP_SUBSTRINGS):
+                    continue
                 ekey = canonicalize_lang_key(ge.name)
                 matched = jp_entries.get(ekey)
                 if matched is None:
-                    # Track GU-only GMD files (e.g. region-specific event quests) for reporting.
-                    if gu_arc.peek_magic(ge)[:4] == GMD_MAGIC:
+                    if ge.type_hash == GMD_TYPE_HASH and gu_arc.peek_magic(ge)[:4] == GMD_MAGIC:
+                        missed_gmd_entries.append(ge)
+                    elif gu_arc.peek_magic(ge)[:4] == GMD_MAGIC and ge.type_hash == GMD_TYPE_HASH:
                         stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
                     continue
 
                 je, jdata = matched
-                kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
+                kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui, type_hash=ge.type_hash)
+                if kind is None:
+                    continue
                 if kind == "gmd":
                     stats.gmd_entries_copied += 1
                 elif kind == "font":
@@ -587,6 +619,15 @@ def build_japanese_mod(
                 if kind in ("font", "gui", "gui_tex") and je.name != ge.name:
                     out_entries.append((je.name, ge.type_hash, jdata))
 
+            flags = gu_arc.entries[0].flags if gu_arc.entries else 0x40000000
+            if missed_gmd_entries:
+                pending_cross_arc_gmd[partial_root / rel_gu] = (
+                    gu_arc.version,
+                    flags,
+                    list(out_entries),
+                    missed_gmd_entries,
+                )
+
             if not out_entries:
                 continue
 
@@ -603,19 +644,56 @@ def build_japanese_mod(
             stats.output_arcs.append(rel_gu)
 
             if not dry_run:
-                flags = gu_arc.entries[0].flags if gu_arc.entries else 0x40000000
                 arc_bytes = SimpleArc.build(out_entries, version=gu_arc.version, flags=flags)
                 dest = partial_root / rel_gu
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(arc_bytes)
 
+    # Cross-archive GMD fallback pass: fill unmatched MHGU archive GMDs (like weapon00..14MsgData_eng
+    # inside eng/arc/resident_eng.arc) from MHXX archives (e.g. arc/ui/equipMsgData.arc) or loose .gmd files.
+    for dest_arc, (arc_ver, arc_flags, existing_entries, missed_list) in pending_cross_arc_gmd.items():
+        rel_gu = dest_arc.relative_to(partial_root).as_posix()
+        added = False
+        out_entries = list(existing_entries)
+        for ge in missed_list:
+            ekey = canonicalize_lang_key(ge.name)
+            jdata: Optional[bytes] = None
+            arc_hit = mhxx_arc_gmd.get(ekey)
+            if arc_hit is not None:
+                jdata = arc_hit[1]
+            else:
+                lp = mhxx_loose_gmd.get(ekey) or mhxx_loose_gmd.get(f"{ekey}.gmd")
+                if lp is not None:
+                    try:
+                        cand = lp.read_bytes()
+                        if cand[:4] == GMD_MAGIC:
+                            jdata = cand
+                    except OSError:
+                        jdata = None
+            if jdata is None:
+                stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
+                continue
+            out_entries.append((ge.name, ge.type_hash, jdata))
+            stats.gmd_entries_copied += 1
+            added = True
+        if added:
+            seen_out = set()
+            deduped = []
+            for item in out_entries:
+                k = (item[0], item[1])
+                if k not in seen_out:
+                    seen_out.add(k)
+                    deduped.append(item)
+            if rel_gu not in stats.output_arcs:
+                stats.archives_written += 1
+                stats.output_arcs.append(rel_gu)
+            if not dry_run:
+                arc_bytes = SimpleArc.build(deduped, version=arc_ver, flags=arc_flags)
+                dest_arc.parent.mkdir(parents=True, exist_ok=True)
+                dest_arc.write_bytes(arc_bytes)
+
     # Loose .gmd message tables and .gfd fonts (most UI/menu/quest/dialogue text in MHGU lives here, not in .arc).
     loose_root = out_dir / "romfs" / "nativeNX"
-    _loose_exts = (".gmd", ".gfd", ".tex", ".gui")
-    mhxx_buckets = index_loose_by_ext(mhxx_native, _loose_exts)
-    mhgu_buckets = index_loose_by_ext(mhgu_native, _loose_exts)
-    mhxx_loose_gmd = mhxx_buckets[".gmd"]
-    mhgu_loose_gmd = mhgu_buckets[".gmd"]
     for key, gu_path in sorted(mhgu_loose_gmd.items()):
         jp_path = mhxx_loose_gmd.get(key)
         rel_gu = gu_path.relative_to(mhgu_native).as_posix()

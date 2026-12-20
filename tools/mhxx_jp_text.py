@@ -157,7 +157,7 @@ def canonicalize_lang_key(path_str: str) -> str:
     """Normalize jpn/eng directory segments and _jpn/_eng suffixes for cross-region matching."""
     norm = path_str.replace("\\", "/").lower()
     norm = LANG_DIR_RE.sub(lambda m: m.group(1), norm)
-    norm = LANG_SUFFIX_RE.sub("_<lang>", norm)
+    norm = LANG_SUFFIX_RE.sub("", norm)
     return norm
 
 
@@ -299,14 +299,26 @@ def overlay_tree(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+def _is_eng_path(rel: str) -> bool:
+    low = rel.replace("\\", "/").lower()
+    return bool(re.search(r"(^|/)eng?/|_(?:eng|en)(?=$|[/.])", low))
+
+
 def index_arcs(native_nx: Path) -> Dict[str, Path]:
-    """Map canonical language-agnostic relative path -> full .arc path."""
+    """Map canonical language-agnostic relative path -> full .arc path.
+
+    When both an unsuffixed archive (arc/resident.arc) and an English one
+    (eng/arc/resident_eng.arc) exist, prefer the English one so it gets patched.
+    """
     mapping: Dict[str, Path] = {}
     for arc_path in sorted(native_nx.rglob("*.arc")):
         rel = arc_path.relative_to(native_nx).as_posix()
         if is_other_eu_lang(rel):
             continue
-        mapping[canonicalize_lang_key(rel)] = arc_path
+        key = canonicalize_lang_key(rel)
+        prev = mapping.get(key)
+        if prev is None or (_is_eng_path(rel) and not _is_eng_path(prev.relative_to(native_nx).as_posix())):
+            mapping[key] = arc_path
     return mapping
 
 

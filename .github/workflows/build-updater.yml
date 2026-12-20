@@ -21,9 +21,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev \
             libcurl4-openssl-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
-            libxkbcommon-dev libwayland-dev libdbus-1-dev libdrm-dev libgbm-dev libegl-dev \
-            libgl-dev libasound2-dev libpulse-dev libudev-dev
+            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdbus-1-dev \
+            libdrm-dev libgbm-dev libegl-dev libgl-dev libasound2-dev libpulse-dev libudev-dev
 
       - name: Install SDL3 3.4.18
         run: |
@@ -32,7 +32,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF \
-            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_X11_XTEST=OFF
           cmake --build /tmp/SDL/build
           sudo cmake --install /tmp/SDL/build
           sudo ldconfig

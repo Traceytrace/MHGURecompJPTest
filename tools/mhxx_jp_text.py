@@ -233,7 +233,7 @@ def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: st
             continue
         print(f"[extract] trying NCA {nca.name} ({nca.stat().st_size / (1024**3):.2f} GiB)")
         if tool_name == "nstool":
-            cmd = [tool_exe, "-k", str(keys_path)] + tik_args + ["-x", "/romfs/", str(romfs_dir), str(nca)]
+            cmd = [tool_exe, "-k", str(keys_path)] + tik_args + ["-x", "/data/", str(romfs_dir), str(nca)]
         else:
             cmd = [tool_exe, "-k", str(keys_path), "-t", "nca", f"--romfsdir={romfs_dir}", str(nca)]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

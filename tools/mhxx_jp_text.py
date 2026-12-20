@@ -68,6 +68,16 @@ GFD_MAGIC = b"GFD\0"
 GUI_MAGIC = b"GUI\0"
 TEX_MAGIC = b"TEX\0"
 GUI_TEX_HINTS = ("gui/",)
+DIALOG_GUI_HINTS = (
+    "window_dialog",
+    "window_notice",
+    "window_kaiwa",
+    "window_quest",
+    "window_main",
+    "window_stop",
+    "window_sub",
+    "window_bg",
+)
 ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
@@ -195,9 +205,9 @@ def is_text_or_font(
         if any(hint in lower for hint in FONT_NAME_HINTS) and "button_" not in lower:
             return "font"
     if include_gui:
-        if magic == GUI_MAGIC:
+        if magic == GUI_MAGIC and any(hint in lower for hint in DIALOG_GUI_HINTS):
             return "gui"
-        if magic == TEX_MAGIC and any(hint in lower for hint in GUI_TEX_HINTS):
+        if magic == TEX_MAGIC and "hd_window" in lower:
             return "gui_tex"
     return None
 
@@ -440,7 +450,7 @@ def build_japanese_mod(
             # copy all matching TEX\0 entries in the same archive so no UI/background
             # texture referenced by a .gui blueprint is left behind.
             entry_magics = [(je, jp_arc.peek_magic(je)) for je in jp_arc.entries]
-            arc_has_gui = include_gui and any(m[:4] == GUI_MAGIC for _, m in entry_magics)
+            arc_has_gui = False
             for je, magic in entry_magics:
                 kind = is_text_or_font(je.name, magic, include_fonts=include_fonts, include_gui=include_gui)
                 if kind is None and arc_has_gui and magic[:4] == TEX_MAGIC:
@@ -485,8 +495,6 @@ def build_japanese_mod(
 
                 je, jdata = matched
                 kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
-                if kind is None and include_gui and jdata[:4] == TEX_MAGIC:
-                    kind = "gui_tex"
                 if kind == "gmd":
                     stats.gmd_entries_copied += 1
                 elif kind == "font":

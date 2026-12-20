@@ -69,7 +69,7 @@ ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
 # Language directory segments (eng\..., jpn\...) and suffixes (_eng, _jpn) in MT Framework paths.
-LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en)/", re.IGNORECASE)
+LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en|loc)/", re.IGNORECASE)
 LANG_SUFFIX_RE = re.compile(r"_(?:jpn|eng|jp|en)(?=$|[/.])", re.IGNORECASE)
 OTHER_LANG_RE = re.compile(r"(?:^|/)(?:fre|ger|ita|spa|kor|cht|chs|cht2|chs2)/|_(?:fre|ger|ita|spa|kor|cht|chs)(?=$|[/.])", re.IGNORECASE)
 

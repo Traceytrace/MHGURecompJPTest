@@ -235,10 +235,12 @@ def rewrite_gui_add_eng(data: bytes, prefix: bytes = b"eng\\") -> bytes:
         if str_base == 0:
             return data
 
-    # Narrow scan to the Resource table [res_start, str_base) when 0x0fc holds a valid start.
-    res_start = struct.unpack_from("<I", data, 0xFC)[0]
-    if not (0x120 <= res_start < str_base):
+    # Resource table sits at [u32 @ 0xC8, u32 @ 0xFC) (verified on window_bg: [0x1a00, 0x1a50)).
+    res_start = struct.unpack_from("<I", data, 0xC8)[0]
+    res_end = struct.unpack_from("<I", data, 0xFC)[0]
+    if not (0x120 <= res_start < res_end <= str_base):
         res_start = 0x120
+        res_end = str_base
 
     # Find every null-terminated string in data[str_base:] that starts with b"GUI\".
     replacements: Dict[int, int] = {}
@@ -260,9 +262,9 @@ def rewrite_gui_add_eng(data: bytes, prefix: bytes = b"eng\\") -> bytes:
     if not replacements:
         return data
 
-    # Repoint matching u32 relative offsets in the resource table.
+    # Repoint matching u32 relative offsets in the Resource table [res_start, res_end).
     patched = 0
-    for off in range(res_start, str_base - 3, 4):
+    for off in range(res_start, res_end - 3, 4):
         val = struct.unpack_from("<I", buf, off)[0]
         if val in replacements:
             struct.pack_into("<I", buf, off, replacements[val])
@@ -271,7 +273,10 @@ def rewrite_gui_add_eng(data: bytes, prefix: bytes = b"eng\\") -> bytes:
     if patched == 0:
         return data
 
-    # Update total file size at offset 0x08.
+    # Keep 16-byte file alignment matching native MHGU .gui binaries, then update file_size @ 0x08.
+    rem = len(buf) % 16
+    if rem:
+        buf.extend(b"\x00" * (16 - rem))
     struct.pack_into("<I", buf, 0x08, len(buf))
     return bytes(buf)
 

@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Build an MHGURecomp Japanese text partial-archive mod from a user-provided MHXX NSP.
+
+This tool never ships or fetches game files or keys. It extracts text (GMD) and
+optional font (GFD/texture) entries from your own MHXX dump and writes a clean
+partial-archive overlay compatible with MHGURecomp's nativeNX/partial/ loader
+and Ryujinx's Partial Archives Forge plugin:
+
+    <out>/romfs/nativeNX/partial/mhxx_jp/<path>.arc
+
+Entries present only in MHGU (for example, region-specific event quests) are
+intentionally omitted from the partial archive so MHGURecomp preserves their
+original English text cleanly.
+
+Examples:
+    # From MHXX NSP (requires nstool or hactool + prod.keys):
+    python tools/mhxx_jp_text.py \\
+        --nsp MHXX_base.nsp \\
+        --update-nsp MHXX_1.4.0_update.nsp \\
+        --keys ~/.switch/prod.keys \\
+        --mhgu-romfs ./data/romfs \\
+        --out ./mods/MHXX-Japanese
+
+    # From an already-extracted MHXX RomFS folder:
+    python tools/mhxx_jp_text.py \\
+        --mhxx-romfs /path/to/mhxx/romfs \\
+        --mhgu-romfs ./data/romfs \\
+        --out ./mods/MHXX-Japanese
+
+    # Inspect what would be mapped without writing any files:
+    python tools/mhxx_jp_text.py \\
+        --mhxx-romfs /path/to/mhxx/romfs \\
+        --mhgu-romfs ./data/romfs \\
+        --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# Reuse tools/mtarc.py when placed inside MHGURecomp/tools/.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+try:
+    import mtarc  # type: ignore
+
+    _HAS_MTARC = True
+except ImportError:
+    _HAS_MTARC = False
+
+ARC_MAGIC = b"ARC\0"
+GMD_MAGIC = b"GMD\0"
+GFD_MAGIC = b"GFD\0"
+ARC_ENTRY_SIZE = 80
+SIZE_MASK = 0x1FFFFFFF
+
+# Language suffixes used in MT Framework asset/archive paths.
+JP_SUFFIX_RE = re.compile(r"(_jpn|_jp)(?=$|[\\/.])", re.IGNORECASE)
+EN_SUFFIX_RE = re.compile(r"(_eng|_en)(?=$|[\\/.])", re.IGNORECASE)
+
+# Fallback resource type hashes only when checking names if magic is wrapped.
+FONT_NAME_HINTS = ("font", "fnt", "gfd")
+
+
+@dataclass
+class ArcEntry:
+    name: str
+    type_hash: int
+    csize: int
+    size: int
+    flags: int
+    offset: int
+
+
+class SimpleArc:
+    """Minimal MT Framework v17 ARC reader/writer (fallback if mtarc.py is absent)."""
+
+    def __init__(self, data: bytes) -> None:
+        if data[:4] != ARC_MAGIC:
+            raise ValueError("not an ARC archive")
+        self.version, count = struct.unpack_from("<HH", data, 4)
+        self.data = data
+        self.entries: List[ArcEntry] = []
+        for i in range(count):
+            off = 12 + i * ARC_ENTRY_SIZE
+            if off + ARC_ENTRY_SIZE > len(data):
+                raise ValueError("truncated ARC entry table")
+            name = data[off : off + 64].split(b"\0", 1)[0].decode("ascii", "replace")
+            type_hash, csize, size_flags, data_off = struct.unpack_from("<IIII", data, off + 64)
+            self.entries.append(
+                ArcEntry(
+                    name=name,
+                    type_hash=type_hash,
+                    csize=csize,
+                    size=size_flags & SIZE_MASK,
+                    flags=size_flags & ~SIZE_MASK,
+                    offset=data_off,
+                )
+            )
+
+    @classmethod
+    def open(cls, path: Path) -> "SimpleArc":
+        return cls(path.read_bytes())
+
+    def read_entry(self, entry: ArcEntry) -> bytes:
+        raw = self.data[entry.offset : entry.offset + entry.csize]
+        if entry.csize == entry.size:
+            try:
+                return zlib.decompress(raw)
+            except zlib.error:
+                return raw
+        return zlib.decompress(raw)
+
+    @staticmethod
+    def build(
+        files: List[Tuple[str, int, bytes]],
+        version: int = 17,
+        flags: int = 0x40000000,
+        align: int = 0x8000,
+    ) -> bytes:
+        if _HAS_MTARC:
+            return mtarc.build(files, version=version, flags=flags, align=align)
+        n = len(files)
+        header = bytearray(ARC_MAGIC + struct.pack("<HHI", version, n, 0))
+        table_end = 12 + n * ARC_ENTRY_SIZE
+        data_start = ((table_end + align - 1) // align) * align if align else table_end
+        off = data_start
+        blobs: List[bytes] = []
+        for name, type_hash, payload in files:
+            comp = zlib.compress(payload, 9)
+            nb = name.encode("ascii", "replace")[:63]
+            header += nb + b"\0" * (64 - len(nb))
+            header += struct.pack("<IIII", type_hash, len(comp), (len(payload) & SIZE_MASK) | flags, off)
+            blobs.append(comp)
+            off += len(comp)
+        if align:
+            header += b"\0" * (data_start - len(header))
+        return bytes(header) + b"".join(blobs)
+
+
+def canonicalize_lang_key(path_str: str) -> str:
+    """Normalize _jpn/_jp/_eng/_en suffixes and separators for cross-region matching."""
+    norm = path_str.replace("\\", "/").lower()
+    norm = JP_SUFFIX_RE.sub("_<lang>", norm)
+    norm = EN_SUFFIX_RE.sub("_<lang>", norm)
+    return norm
+
+
+def is_text_or_font(entry_name: str, payload: bytes, include_fonts: bool) -> Optional[str]:
+    """Classify an archive entry as 'gmd', 'font', or None."""
+    magic = payload[:4]
+    if magic == GMD_MAGIC:
+        return "gmd"
+    if include_fonts:
+        if magic == GFD_MAGIC:
+            return "font"
+        lower = entry_name.replace("\\", "/").lower()
+        if any(hint in lower for hint in FONT_NAME_HINTS) and magic in (b"TEX\0", b"GFD\0", b"GMD\0"):
+            return "font"
+    return None
+
+
+def find_extractor() -> Tuple[str, str]:
+    """Locate nstool or hactool on PATH."""
+    for tool in ("nstool", "hactool"):
+        exe = shutil.which(tool)
+        if exe:
+            return tool, exe
+    raise RuntimeError(
+        "Neither 'nstool' nor 'hactool' was found on PATH.\n"
+        "Install one of them, or extract the MHXX RomFS manually and pass --mhxx-romfs <dir>."
+    )
+
+
+def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: str) -> Path:
+    """Extract the largest NCA's RomFS from an NSP using nstool or hactool."""
+    if not nsp_path.is_file():
+        raise FileNotFoundError(f"NSP not found: {nsp_path}")
+    if not keys_path.is_file():
+        raise FileNotFoundError(f"Keys file not found: {keys_path}")
+
+    tool_name, tool_exe = find_extractor()
+    pfs_dir = work_dir / f"{label}_pfs0"
+    romfs_dir = work_dir / f"{label}_romfs"
+    pfs_dir.mkdir(parents=True, exist_ok=True)
+    romfs_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[extract] unpacking NSP container ({label}): {nsp_path.name} via {tool_name}")
+    if tool_name == "nstool":
+        cmd = [tool_exe, "-k", str(keys_path), "-x", "/", str(pfs_dir), str(nsp_path)]
+    else:
+        cmd = [tool_exe, "-k", str(keys_path), "-t", "pfs0", f"--pfs0dir={pfs_dir}", str(nsp_path)]
+    subprocess.run(cmd, check=True)
+
+    ncas = sorted(pfs_dir.glob("*.nca"), key=lambda p: p.stat().st_size, reverse=True)
+    if not ncas:
+        raise RuntimeError(f"No .nca files found inside {nsp_path}")
+
+    # Try largest NCAs first (Program NCA holds RomFS).
+    for nca in ncas:
+        if nca.name.endswith(".cnmt.nca"):
+            continue
+        print(f"[extract] trying NCA {nca.name} ({nca.stat().st_size / (1024**3):.2f} GiB)")
+        if tool_name == "nstool":
+            cmd = [tool_exe, "-k", str(keys_path), "--romfs", str(romfs_dir), str(nca)]
+        else:
+            cmd = [tool_exe, "-k", str(keys_path), "-t", "nca", f"--romfsdir={romfs_dir}", str(nca)]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode == 0 and any(romfs_dir.iterdir()):
+            print(f"[extract] extracted RomFS from {nca.name} -> {romfs_dir}")
+            return romfs_dir
+
+    raise RuntimeError(f"Could not extract RomFS from any NCA inside {nsp_path}")
+
+
+def overlay_tree(src: Path, dst: Path) -> None:
+    """Copy files from src over dst (for applying a title update RomFS)."""
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        target = dst / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
+
+def index_arcs(native_nx: Path) -> Dict[str, Path]:
+    """Map canonical language-agnostic relative path -> full .arc path."""
+    mapping: Dict[str, Path] = {}
+    for arc_path in sorted(native_nx.rglob("*.arc")):
+        rel = arc_path.relative_to(native_nx).as_posix()
+        mapping[canonicalize_lang_key(rel)] = arc_path
+    return mapping
+
+
+@dataclass
+class BuildStats:
+    archives_scanned: int = 0
+    archives_matched: int = 0
+    archives_written: int = 0
+    gmd_entries_copied: int = 0
+    font_entries_copied: int = 0
+    unmatched_gu_gmd: List[str] = field(default_factory=list)
+    output_arcs: List[str] = field(default_factory=list)
+
+
+def build_japanese_mod(
+    mhxx_romfs: Path,
+    mhgu_romfs: Path,
+    out_dir: Path,
+    include_fonts: bool = True,
+    dry_run: bool = False,
+) -> BuildStats:
+    mhxx_native = mhxx_romfs / "nativeNX" if (mhxx_romfs / "nativeNX").is_dir() else mhxx_romfs
+    mhgu_native = mhgu_romfs / "nativeNX" if (mhgu_romfs / "nativeNX").is_dir() else mhgu_romfs
+
+    if not mhxx_native.is_dir():
+        raise FileNotFoundError(f"MHXX nativeNX directory not found: {mhxx_native}")
+    if not mhgu_native.is_dir():
+        raise FileNotFoundError(f"MHGU nativeNX directory not found: {mhgu_native}")
+
+    stats = BuildStats()
+    mhxx_arcs = index_arcs(mhxx_native)
+    mhgu_arcs = index_arcs(mhgu_native)
+    partial_root = out_dir / "romfs" / "nativeNX" / "partial" / "mhxx_jp"
+
+    for key, gu_arc_path in sorted(mhgu_arcs.items()):
+        stats.archives_scanned += 1
+        jp_arc_path = mhxx_arcs.get(key)
+        if jp_arc_path is None:
+            continue
+        stats.archives_matched += 1
+
+        try:
+            gu_arc = SimpleArc.open(gu_arc_path)
+            jp_arc = SimpleArc.open(jp_arc_path)
+        except (OSError, ValueError, zlib.error):
+            continue
+
+        # Build canonical lookup of MHXX entries.
+        jp_entries: Dict[str, Tuple[ArcEntry, bytes]] = {}
+        for je in jp_arc.entries:
+            try:
+                jdata = jp_arc.read_entry(je)
+            except (OSError, zlib.error):
+                continue
+            kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts)
+            if kind is None:
+                continue
+            jp_entries[canonicalize_lang_key(je.name)] = (je, jdata)
+
+        if not jp_entries:
+            continue
+
+        out_entries: List[Tuple[str, int, bytes]] = []
+        rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
+
+        for ge in gu_arc.entries:
+            ekey = canonicalize_lang_key(ge.name)
+            matched = jp_entries.get(ekey)
+            if matched is None:
+                # Track GU-only GMD files (e.g. region-specific event quests) for reporting.
+                try:
+                    gdata = gu_arc.read_entry(ge)
+                except (OSError, zlib.error):
+                    continue
+                if gdata[:4] == GMD_MAGIC:
+                    stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
+                continue
+
+            _je, jdata = matched
+            kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts)
+            if kind == "gmd":
+                stats.gmd_entries_copied += 1
+            elif kind == "font":
+                stats.font_entries_copied += 1
+            out_entries.append((ge.name, ge.type_hash, jdata))
+
+        if not out_entries:
+            continue
+
+        stats.archives_written += 1
+        stats.output_arcs.append(rel_gu)
+
+        if not dry_run:
+            flags = gu_arc.entries[0].flags if gu_arc.entries else 0x40000000
+            arc_bytes = SimpleArc.build(out_entries, version=gu_arc.version, flags=flags)
+            dest = partial_root / rel_gu
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(arc_bytes)
+
+    if not dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "mod": out_dir.name,
+            "partial_root": str(partial_root.relative_to(out_dir).as_posix()),
+            "include_fonts": include_fonts,
+            "archives_scanned": stats.archives_scanned,
+            "archives_matched": stats.archives_matched,
+            "archives_written": stats.archives_written,
+            "gmd_entries_copied": stats.gmd_entries_copied,
+            "font_entries_copied": stats.font_entries_copied,
+            "unmatched_gu_gmd_count": len(stats.unmatched_gu_gmd),
+            "unmatched_gu_gmd": stats.unmatched_gu_gmd,
+            "output_arcs": stats.output_arcs,
+        }
+        (out_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    return stats
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Extract Japanese text (and fonts) from an MHXX NSP into an MHGURecomp partial-archive mod."
+    )
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--nsp", type=Path, help="Path to base MHXX .nsp file")
+    src.add_argument("--mhxx-romfs", type=Path, help="Path to an already-extracted MHXX romfs/ directory")
+
+    p.add_argument("--update-nsp", type=Path, help="Optional MHXX title update .nsp (e.g. 1.4.0)")
+    p.add_argument(
+        "--keys",
+        type=Path,
+        default=Path.home() / ".switch" / "prod.keys",
+        help="Path to Switch prod.keys (default: ~/.switch/prod.keys)",
+    )
+    p.add_argument("--mhgu-romfs", type=Path, required=True, help="Path to MHGURecomp/data/romfs")
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=Path("mods") / "MHXX-Japanese",
+        help="Output mod directory (default: mods/MHXX-Japanese)",
+    )
+    p.add_argument(
+        "--no-fonts",
+        action="store_true",
+        help="Skip font resource extraction (only extract GMD text tables)",
+    )
+    p.add_argument(
+        "--work-dir",
+        type=Path,
+        help="Temporary directory for NSP extraction (deleted only if auto-created)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report matched/unmatched archives and entries without writing mod files",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    temp_ctx = None
+    try:
+        if args.mhxx_romfs is not None:
+            mhxx_romfs = args.mhxx_romfs
+        else:
+            if args.work_dir is not None:
+                work_dir = args.work_dir
+                work_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                temp_ctx = tempfile.TemporaryDirectory(prefix="mhxx_jp_")
+                work_dir = Path(temp_ctx.name)
+            mhxx_romfs = extract_nsp_romfs(args.nsp, args.keys, work_dir, "base")
+            if args.update_nsp is not None:
+                update_romfs = extract_nsp_romfs(args.update_nsp, args.keys, work_dir, "update")
+                print("[extract] overlaying update RomFS onto base RomFS")
+                overlay_tree(update_romfs, mhxx_romfs)
+
+        stats = build_japanese_mod(
+            mhxx_romfs=mhxx_romfs,
+            mhgu_romfs=args.mhgu_romfs,
+            out_dir=args.out,
+            include_fonts=not args.no_fonts,
+            dry_run=args.dry_run,
+        )
+
+        mode = "DRY RUN" if args.dry_run else "DONE"
+        print(
+            f"[{mode}] scanned {stats.archives_scanned} MHGU arcs | "
+            f"matched {stats.archives_matched} | wrote {stats.archives_written} partial arcs | "
+            f"{stats.gmd_entries_copied} GMD tables | {stats.font_entries_copied} font entries | "
+            f"{len(stats.unmatched_gu_gmd)} GU-only GMD fallbacks"
+        )
+        if not args.dry_run:
+            print(f"[DONE] mod written to: {args.out}")
+            print(f"[DONE] manifest written to: {args.out / 'manifest.json'}")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

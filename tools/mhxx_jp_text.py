@@ -462,6 +462,31 @@ def build_japanese_mod(
             shutil.copy2(jp_path, dest)
 
     if include_fonts:
+        # Collect font entries packed inside MHXX .arc files (keyed without extension,
+        # because MT Framework archive entries omit .gfd/.tex suffixes).
+        # This bridges MHGU loose fonts (e.g. eng/GUI/02_common/font/font_festa.gfd)
+        # that MHXX packs inside nativeNX/arc/resident.arc.
+        mhxx_arc_fonts: Dict[str, bytes] = {}
+        for jp_paths in mhxx_arcs.values():
+            for jp_arc_path in jp_paths:
+                try:
+                    jp_arc = SimpleArc.open(jp_arc_path)
+                except (OSError, ValueError, zlib.error):
+                    continue
+                for je in jp_arc.entries:
+                    jlow = je.name.replace("\\", "/").lower()
+                    if not any(h in jlow for h in FONT_NAME_HINTS) or "button_" in jlow:
+                        continue
+                    try:
+                        jdata = jp_arc.read_entry(je)
+                    except (OSError, zlib.error):
+                        continue
+                    k = canonicalize_lang_key(je.name)
+                    mhxx_arc_fonts[k] = jdata
+                    # Also index without extension if present.
+                    if "." in k:
+                        mhxx_arc_fonts[k.rsplit(".", 1)[0]] = jdata
+
         mhxx_loose_fonts = index_loose_files(mhxx_native, (".gfd", ".tex"))
         mhgu_loose_fonts = index_loose_files(mhgu_native, (".gfd", ".tex"))
         for key, gu_path in sorted(mhgu_loose_fonts.items()):
@@ -472,13 +497,22 @@ def build_japanese_mod(
             ):
                 continue
             jp_path = mhxx_loose_fonts.get(key)
-            if jp_path is None:
+            if jp_path is not None:
+                stats.loose_font_copied += 1
+                if not dry_run:
+                    dest = loose_root / rel_gu
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(jp_path, dest)
                 continue
-            stats.loose_font_copied += 1
-            if not dry_run:
-                dest = loose_root / rel_gu
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(jp_path, dest)
+            # Fallback: extract matching font from MHXX .arc archives (e.g. resident.arc).
+            key_no_ext = key.rsplit(".", 1)[0] if "." in key else key
+            arc_data = mhxx_arc_fonts.get(key) or mhxx_arc_fonts.get(key_no_ext)
+            if arc_data is not None:
+                stats.loose_font_copied += 1
+                if not dry_run:
+                    dest = loose_root / rel_gu
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(arc_data)
 
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)

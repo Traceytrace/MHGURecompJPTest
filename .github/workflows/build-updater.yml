@@ -2,6 +2,14 @@ name: Build JP Updater Release
 
 on:
   push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'tools/mhxx_jp_text.py'
+      - 'tools/mtarc.py'
+      - 'updater/**'
+      - '.github/workflows/build-updater.yml'
     tags:
       - '*'
   workflow_dispatch:
@@ -38,14 +46,15 @@ jobs:
           sudo ldconfig
 
       - name: Fetch latest upstream Linux-MHGURecomp release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /tmp/upstream dist
-          URL=$(curl -fsSL https://api.github.com/repos/morerokk/MHGURecomp/releases/latest \
-            | jq -r '.assets[] | select(.name | startswith("Linux-MHGURecomp.") and endswith(".tar.gz")) | .browser_download_url' \
-            | head -n 1)
-          echo "Downloading $URL"
-          curl -fsSL "$URL" -o /tmp/upstream.tar.gz
-          tar -xzf /tmp/upstream.tar.gz -C /tmp/upstream
+          mkdir -p /tmp/upstream /tmp/dl dist
+          gh release download --repo morerokk/MHGURecomp \
+            --pattern 'Linux-MHGURecomp.*.tar.gz' \
+            --dir /tmp/dl
+          TAR_FILE=$(find /tmp/dl -name 'Linux-MHGURecomp.*.tar.gz' | head -n 1)
+          tar -xzf "$TAR_FILE" -C /tmp/upstream
           if [ -f /tmp/upstream/mhgurecomp ]; then
             cp -a /tmp/upstream/. dist/
           else
@@ -54,11 +63,14 @@ jobs:
           fi
 
       - name: Fetch bundled nstool for NSP extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dist/tools /tmp/nstool
-          curl -fsSL https://github.com/jakcron/nstool/releases/download/v1.9.2/nstool-v1.9.2-ubuntu_x86_64.zip \
-            -o /tmp/nstool.zip
-          unzip -o /tmp/nstool.zip -d /tmp/nstool
+          gh release download v1.9.2 --repo jakcron/nstool \
+            --pattern 'nstool-v1.9.2-ubuntu_x86_64.zip' \
+            --dir /tmp/nstool
+          unzip -o /tmp/nstool/nstool-v1.9.2-ubuntu_x86_64.zip -d /tmp/nstool
           NSTOOL_BIN=$(find /tmp/nstool -type f -name nstool | head -n 1)
           cp "$NSTOOL_BIN" dist/tools/nstool
           chmod +x dist/tools/nstool
@@ -66,7 +78,11 @@ jobs:
       - name: Build mhgurecomp-updater and overlay JP tools
         run: |
           mkdir -p dist/tools
-          VERSION="${GITHUB_REF_NAME:-dev}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="jp-latest"
+          fi
           gcc -O2 -Wall -DMHGU_VERSION="\"${VERSION}\"" \
             updater/updater.c updater/archive.c updater/http.c updater/json.c updater/sha256.c \
             -o dist/mhgurecomp-updater \
@@ -76,7 +92,11 @@ jobs:
 
       - name: Package full Linux tar.gz
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="jp-latest"
+          fi
           NAME="Linux-MHGURecomp-JP.${TAG}.tar.gz"
           tar -czf "$NAME" -C dist .
           echo "ARCHIVE_NAME=$NAME" >> "$GITHUB_ENV"
@@ -88,8 +108,10 @@ jobs:
           name: Linux-MHGURecomp-JP
           path: ${{ env.ARCHIVE_NAME }}
 
-      - name: Attach tar.gz to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'jp-latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'MHGURecomp JP (Latest)' }}
+          make_latest: 'true'
           files: ${{ env.ARCHIVE_NAME }}

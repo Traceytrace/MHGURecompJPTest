@@ -500,7 +500,7 @@ def build_japanese_mod(
                 # while MHGU entries have eng\ prefixed (eng\GUI\99_texture\...).
                 # arcmerge.c natively appends extra entries, so also emit the JP
                 # unprefixed name for fonts/UI textures when it differs from ge.name.
-                if kind in ("font", "gui_tex") and je.name != ge.name:
+                if kind in ("font", "gui", "gui_tex") and je.name != ge.name:
                     out_entries.append((je.name, ge.type_hash, jdata))
 
             if not out_entries:

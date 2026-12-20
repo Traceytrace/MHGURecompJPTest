@@ -310,6 +310,20 @@ def index_arcs(native_nx: Path) -> Dict[str, Path]:
     return mapping
 
 
+def index_loose_files(native_nx: Path, extensions: Tuple[str, ...]) -> Dict[str, Path]:
+    """Map canonical language-agnostic relative path -> loose file path for given extensions."""
+    mapping: Dict[str, Path] = {}
+    ext_set = {e.lower() for e in extensions}
+    for fpath in sorted(native_nx.rglob("*")):
+        if not fpath.is_file() or fpath.suffix.lower() not in ext_set:
+            continue
+        rel = fpath.relative_to(native_nx).as_posix()
+        if is_other_eu_lang(rel):
+            continue
+        mapping[canonicalize_lang_key(rel)] = fpath
+    return mapping
+
+
 @dataclass
 class BuildStats:
     archives_scanned: int = 0
@@ -317,6 +331,8 @@ class BuildStats:
     archives_written: int = 0
     gmd_entries_copied: int = 0
     font_entries_copied: int = 0
+    loose_gmd_copied: int = 0
+    loose_font_copied: int = 0
     unmatched_gu_gmd: List[str] = field(default_factory=list)
     output_arcs: List[str] = field(default_factory=list)
 
@@ -408,6 +424,36 @@ def build_japanese_mod(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(arc_bytes)
 
+    # Loose .gmd message tables and .gfd fonts (most UI/menu/quest/dialogue text in MHGU lives here, not in .arc).
+    loose_root = out_dir / "romfs" / "nativeNX"
+    mhxx_loose_gmd = index_loose_files(mhxx_native, (".gmd",))
+    mhgu_loose_gmd = index_loose_files(mhgu_native, (".gmd",))
+    for key, gu_path in sorted(mhgu_loose_gmd.items()):
+        jp_path = mhxx_loose_gmd.get(key)
+        rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+        if jp_path is None:
+            stats.unmatched_gu_gmd.append(rel_gu)
+            continue
+        stats.loose_gmd_copied += 1
+        if not dry_run:
+            dest = loose_root / rel_gu
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(jp_path, dest)
+
+    if include_fonts:
+        mhxx_loose_gfd = index_loose_files(mhxx_native, (".gfd",))
+        mhgu_loose_gfd = index_loose_files(mhgu_native, (".gfd",))
+        for key, gu_path in sorted(mhgu_loose_gfd.items()):
+            jp_path = mhxx_loose_gfd.get(key)
+            if jp_path is None:
+                continue
+            rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+            stats.loose_font_copied += 1
+            if not dry_run:
+                dest = loose_root / rel_gu
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(jp_path, dest)
+
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
@@ -419,6 +465,8 @@ def build_japanese_mod(
             "archives_written": stats.archives_written,
             "gmd_entries_copied": stats.gmd_entries_copied,
             "font_entries_copied": stats.font_entries_copied,
+            "loose_gmd_copied": stats.loose_gmd_copied,
+            "loose_font_copied": stats.loose_font_copied,
             "unmatched_gu_gmd_count": len(stats.unmatched_gu_gmd),
             "unmatched_gu_gmd": stats.unmatched_gu_gmd,
             "output_arcs": stats.output_arcs,
@@ -504,7 +552,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             f"[{mode}] scanned {stats.archives_scanned} MHGU arcs | "
             f"matched {stats.archives_matched} | wrote {stats.archives_written} partial arcs | "
-            f"{stats.gmd_entries_copied} GMD tables | {stats.font_entries_copied} font entries | "
+            f"{stats.gmd_entries_copied} arc GMD | {stats.loose_gmd_copied} loose GMD | "
+            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | "
             f"{len(stats.unmatched_gu_gmd)} GU-only GMD fallbacks"
         )
         if not args.dry_run:

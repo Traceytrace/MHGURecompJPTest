@@ -175,8 +175,11 @@ def is_text_or_font(entry_name: str, payload: bytes, include_fonts: bool) -> Opt
 
 
 def find_extractor() -> Tuple[str, str]:
-    """Locate nstool or hactool on PATH."""
+    """Locate bundled nstool/hactool next to this script first, then on PATH."""
     for tool in ("nstool", "hactool"):
+        for cand in (_SCRIPT_DIR / tool, _SCRIPT_DIR / f"{tool}.exe"):
+            if cand.is_file():
+                return tool, str(cand)
         exe = shutil.which(tool)
         if exe:
             return tool, exe

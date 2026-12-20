@@ -68,9 +68,10 @@ GFD_MAGIC = b"GFD\0"
 ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
-# Language suffixes used in MT Framework asset/archive paths.
-JP_SUFFIX_RE = re.compile(r"(_jpn|_jp)(?=$|[\\/.])", re.IGNORECASE)
-EN_SUFFIX_RE = re.compile(r"(_eng|_en)(?=$|[\\/.])", re.IGNORECASE)
+# Language directory segments (eng\..., jpn\...) and suffixes (_eng, _jpn) in MT Framework paths.
+LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en)(?=/)", re.IGNORECASE)
+LANG_SUFFIX_RE = re.compile(r"_(?:jpn|eng|jp|en)(?=$|[/.])", re.IGNORECASE)
+OTHER_LANG_RE = re.compile(r"(?:^|/)(?:fre|ger|ita|spa|kor|cht|chs)/|_(?:fre|ger|ita|spa|kor|cht|chs)(?=$|[/.])", re.IGNORECASE)
 
 # Fallback resource type hashes only when checking names if magic is wrapped.
 FONT_NAME_HINTS = ("font", "fnt", "gfd")
@@ -153,11 +154,17 @@ class SimpleArc:
 
 
 def canonicalize_lang_key(path_str: str) -> str:
-    """Normalize _jpn/_jp/_eng/_en suffixes and separators for cross-region matching."""
+    """Normalize jpn/eng directory segments and _jpn/_eng suffixes for cross-region matching."""
     norm = path_str.replace("\\", "/").lower()
-    norm = JP_SUFFIX_RE.sub("_<lang>", norm)
-    norm = EN_SUFFIX_RE.sub("_<lang>", norm)
+    norm = LANG_DIR_RE.sub(lambda m: m.group(1) + "<lang>", norm)
+    norm = LANG_SUFFIX_RE.sub("_<lang>", norm)
     return norm
+
+
+def is_other_eu_lang(path_str: str) -> bool:
+    """Return True for non-English EU/localized entries (fre/ger/ita/spa/etc.) we should leave alone."""
+    norm = path_str.replace("\\", "/").lower()
+    return bool(OTHER_LANG_RE.search(norm))
 
 
 def is_text_or_font(entry_name: str, payload: bytes, include_fonts: bool) -> Optional[str]:
@@ -297,6 +304,8 @@ def index_arcs(native_nx: Path) -> Dict[str, Path]:
     mapping: Dict[str, Path] = {}
     for arc_path in sorted(native_nx.rglob("*.arc")):
         rel = arc_path.relative_to(native_nx).as_posix()
+        if is_other_eu_lang(rel):
+            continue
         mapping[canonicalize_lang_key(rel)] = arc_path
     return mapping
 
@@ -364,6 +373,8 @@ def build_japanese_mod(
         rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
 
         for ge in gu_arc.entries:
+            if is_other_eu_lang(ge.name):
+                continue
             ekey = canonicalize_lang_key(ge.name)
             matched = jp_entries.get(ekey)
             if matched is None:

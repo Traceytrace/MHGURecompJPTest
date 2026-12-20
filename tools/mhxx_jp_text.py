@@ -144,9 +144,8 @@ class SimpleArc:
         version: int = 17,
         flags: int = 0x40000000,
         align: int = 0x8000,
+        level: int = 1,
     ) -> bytes:
-        if _HAS_MTARC:
-            return mtarc.build(files, version=version, flags=flags, align=align)
         n = len(files)
         header = bytearray(ARC_MAGIC + struct.pack("<HHI", version, n, 0))
         table_end = 12 + n * ARC_ENTRY_SIZE
@@ -154,7 +153,7 @@ class SimpleArc:
         off = data_start
         blobs: List[bytes] = []
         for name, type_hash, payload in files:
-            comp = zlib.compress(payload, 9)
+            comp = zlib.compress(payload, level)
             nb = name.encode("ascii", "replace")[:63]
             header += nb + b"\0" * (64 - len(nb))
             header += struct.pack("<IIII", type_hash, len(comp), (len(payload) & SIZE_MASK) | flags, off)
@@ -347,6 +346,23 @@ def index_arcs(native_nx: Path) -> Dict[str, List[Path]]:
     return mapping
 
 
+def index_loose_by_ext(native_nx: Path, extensions: Tuple[str, ...]) -> Dict[str, Dict[str, Path]]:
+    """Scan native_nx once and return {ext: {canonical_key: Path}} for all requested extensions."""
+    ext_set = {e.lower() for e in extensions}
+    buckets: Dict[str, Dict[str, Path]] = {e: {} for e in ext_set}
+    for fpath in sorted(native_nx.rglob("*")):
+        if not fpath.is_file():
+            continue
+        ext = fpath.suffix.lower()
+        if ext not in ext_set:
+            continue
+        rel = fpath.relative_to(native_nx).as_posix()
+        if is_other_eu_lang(rel):
+            continue
+        buckets[ext][canonicalize_lang_key(rel)] = fpath
+    return buckets
+
+
 def index_loose_files(native_nx: Path, extensions: Tuple[str, ...]) -> Dict[str, Path]:
     """Map canonical language-agnostic relative path -> loose file path for given extensions."""
     mapping: Dict[str, Path] = {}
@@ -401,7 +417,10 @@ def build_japanese_mod(
     mhxx_arc_fonts: Dict[str, bytes] = {}
     seen_jp_font_arcs: set[Path] = set()
 
-    for key, gu_arc_paths in sorted(mhgu_arcs.items()):
+    total_keys = len(mhgu_arcs)
+    for idx, (key, gu_arc_paths) in enumerate(sorted(mhgu_arcs.items()), 1):
+        if idx % 2000 == 0:
+            print(f"[progress] {idx}/{total_keys} archive keys | wrote {stats.archives_written} partial arcs", flush=True)
         jp_arc_paths = mhxx_arcs.get(key)
         if not jp_arc_paths:
             stats.archives_scanned += len(gu_arc_paths)
@@ -464,7 +483,7 @@ def build_japanese_mod(
                         stats.unmatched_gu_gmd.append(f"{rel_gu}::{ge.name}")
                     continue
 
-                _je, jdata = matched
+                je, jdata = matched
                 kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
                 if kind is None and include_gui and jdata[:4] == TEX_MAGIC:
                     kind = "gui_tex"
@@ -477,9 +496,24 @@ def build_japanese_mod(
                 elif kind == "gui_tex":
                     stats.gui_tex_entries_copied += 1
                 out_entries.append((ge.name, ge.type_hash, jdata))
+                # MHXX .gui files store unprefixed paths (e.g. GUI\99_texture\...)
+                # while MHGU entries have eng\ prefixed (eng\GUI\99_texture\...).
+                # arcmerge.c natively appends extra entries, so also emit the JP
+                # unprefixed name for fonts/UI textures when it differs from ge.name.
+                if kind in ("font", "gui_tex") and je.name != ge.name:
+                    out_entries.append((je.name, ge.type_hash, jdata))
 
             if not out_entries:
                 continue
+
+            seen_out = set()
+            deduped = []
+            for item in out_entries:
+                k = (item[0], item[1])
+                if k not in seen_out:
+                    seen_out.add(k)
+                    deduped.append(item)
+            out_entries = deduped
 
             stats.archives_written += 1
             stats.output_arcs.append(rel_gu)
@@ -493,8 +527,11 @@ def build_japanese_mod(
 
     # Loose .gmd message tables and .gfd fonts (most UI/menu/quest/dialogue text in MHGU lives here, not in .arc).
     loose_root = out_dir / "romfs" / "nativeNX"
-    mhxx_loose_gmd = index_loose_files(mhxx_native, (".gmd",))
-    mhgu_loose_gmd = index_loose_files(mhgu_native, (".gmd",))
+    _loose_exts = (".gmd", ".gfd", ".tex", ".gui")
+    mhxx_buckets = index_loose_by_ext(mhxx_native, _loose_exts)
+    mhgu_buckets = index_loose_by_ext(mhgu_native, _loose_exts)
+    mhxx_loose_gmd = mhxx_buckets[".gmd"]
+    mhgu_loose_gmd = mhgu_buckets[".gmd"]
     for key, gu_path in sorted(mhgu_loose_gmd.items()):
         jp_path = mhxx_loose_gmd.get(key)
         rel_gu = gu_path.relative_to(mhgu_native).as_posix()
@@ -509,8 +546,8 @@ def build_japanese_mod(
 
     if include_fonts:
 
-        mhxx_loose_fonts = index_loose_files(mhxx_native, (".gfd", ".tex"))
-        mhgu_loose_fonts = index_loose_files(mhgu_native, (".gfd", ".tex"))
+        mhxx_loose_fonts = {**mhxx_buckets[".gfd"], **mhxx_buckets[".tex"]}
+        mhgu_loose_fonts = {**mhgu_buckets[".gfd"], **mhgu_buckets[".tex"]}
         for key, gu_path in sorted(mhgu_loose_fonts.items()):
             rel_gu = gu_path.relative_to(mhgu_native).as_posix()
             low = rel_gu.lower()
@@ -537,8 +574,8 @@ def build_japanese_mod(
                     dest.write_bytes(arc_data)
 
     if include_gui:
-        mhxx_loose_gui = index_loose_files(mhxx_native, (".gui",))
-        mhgu_loose_gui = index_loose_files(mhgu_native, (".gui",))
+        mhxx_loose_gui = mhxx_buckets[".gui"]
+        mhgu_loose_gui = mhgu_buckets[".gui"]
         for key, gu_path in sorted(mhgu_loose_gui.items()):
             jp_path = mhxx_loose_gui.get(key)
             if jp_path is None:
@@ -549,8 +586,8 @@ def build_japanese_mod(
                 dest = loose_root / rel_gu
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(jp_path, dest)
-        mhxx_loose_ui_tex = index_loose_files(mhxx_native, (".tex",))
-        mhgu_loose_ui_tex = index_loose_files(mhgu_native, (".tex",))
+        mhxx_loose_ui_tex = mhxx_buckets[".tex"]
+        mhgu_loose_ui_tex = mhgu_buckets[".tex"]
         for key, gu_path in sorted(mhgu_loose_ui_tex.items()):
             rel_gu = gu_path.relative_to(mhgu_native).as_posix()
             low = rel_gu.lower()

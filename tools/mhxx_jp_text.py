@@ -65,6 +65,7 @@ except ImportError:
 ARC_MAGIC = b"ARC\0"
 GMD_MAGIC = b"GMD\0"
 GFD_MAGIC = b"GFD\0"
+GUI_MAGIC = b"GUI\0"
 ARC_ENTRY_SIZE = 80
 SIZE_MASK = 0x1FFFFFFF
 
@@ -167,11 +168,18 @@ def is_other_eu_lang(path_str: str) -> bool:
     return bool(OTHER_LANG_RE.search(norm))
 
 
-def is_text_or_font(entry_name: str, payload: bytes, include_fonts: bool) -> Optional[str]:
-    """Classify an archive entry as 'gmd', 'font', or None."""
+def is_text_or_font(
+    entry_name: str,
+    payload: bytes,
+    include_fonts: bool,
+    include_gui: bool = True,
+) -> Optional[str]:
+    """Classify an archive entry as 'gmd', 'font', 'gui', or None."""
     magic = payload[:4]
     if magic == GMD_MAGIC:
         return "gmd"
+    if include_gui and magic == GUI_MAGIC:
+        return "gui"
     if include_fonts:
         if magic == GFD_MAGIC:
             return "font"
@@ -346,8 +354,10 @@ class BuildStats:
     archives_written: int = 0
     gmd_entries_copied: int = 0
     font_entries_copied: int = 0
+    gui_entries_copied: int = 0
     loose_gmd_copied: int = 0
     loose_font_copied: int = 0
+    loose_gui_copied: int = 0
     unmatched_gu_gmd: List[str] = field(default_factory=list)
     output_arcs: List[str] = field(default_factory=list)
 
@@ -357,6 +367,7 @@ def build_japanese_mod(
     mhgu_romfs: Path,
     out_dir: Path,
     include_fonts: bool = True,
+    include_gui: bool = True,
     dry_run: bool = False,
 ) -> BuildStats:
     mhxx_native = mhxx_romfs / "nativeNX" if (mhxx_romfs / "nativeNX").is_dir() else mhxx_romfs
@@ -390,7 +401,7 @@ def build_japanese_mod(
                     jdata = jp_arc.read_entry(je)
                 except (OSError, zlib.error):
                     continue
-                kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts)
+                kind = is_text_or_font(je.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
                 if kind is None:
                     continue
                 jp_entries[canonicalize_lang_key(je.name)] = (je, jdata)
@@ -425,11 +436,13 @@ def build_japanese_mod(
                     continue
 
                 _je, jdata = matched
-                kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts)
+                kind = is_text_or_font(ge.name, jdata, include_fonts=include_fonts, include_gui=include_gui)
                 if kind == "gmd":
                     stats.gmd_entries_copied += 1
                 elif kind == "font":
                     stats.font_entries_copied += 1
+                elif kind == "gui":
+                    stats.gui_entries_copied += 1
                 out_entries.append((ge.name, ge.type_hash, jdata))
 
             if not out_entries:
@@ -514,19 +527,36 @@ def build_japanese_mod(
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(arc_data)
 
+    if include_gui:
+        mhxx_loose_gui = index_loose_files(mhxx_native, (".gui",))
+        mhgu_loose_gui = index_loose_files(mhgu_native, (".gui",))
+        for key, gu_path in sorted(mhgu_loose_gui.items()):
+            jp_path = mhxx_loose_gui.get(key)
+            if jp_path is None:
+                continue
+            rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+            stats.loose_gui_copied += 1
+            if not dry_run:
+                dest = loose_root / rel_gu
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(jp_path, dest)
+
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "mod": out_dir.name,
             "partial_root": str(partial_root.relative_to(out_dir).as_posix()),
             "include_fonts": include_fonts,
+            "include_gui": include_gui,
             "archives_scanned": stats.archives_scanned,
             "archives_matched": stats.archives_matched,
             "archives_written": stats.archives_written,
             "gmd_entries_copied": stats.gmd_entries_copied,
             "font_entries_copied": stats.font_entries_copied,
+            "gui_entries_copied": stats.gui_entries_copied,
             "loose_gmd_copied": stats.loose_gmd_copied,
             "loose_font_copied": stats.loose_font_copied,
+            "loose_gui_copied": stats.loose_gui_copied,
             "unmatched_gu_gmd_count": len(stats.unmatched_gu_gmd),
             "unmatched_gu_gmd": stats.unmatched_gu_gmd,
             "output_arcs": stats.output_arcs,
@@ -567,6 +597,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Skip font resource extraction (only extract GMD text tables)",
     )
     p.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Skip .gui dialog/window layout extraction",
+    )
+    p.add_argument(
         "--work-dir",
         type=Path,
         help="Temporary directory for NSP extraction (deleted only if auto-created)",
@@ -605,6 +640,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mhgu_romfs=args.mhgu_romfs,
             out_dir=args.out,
             include_fonts=not args.no_fonts,
+            include_gui=not args.no_gui,
             dry_run=args.dry_run,
         )
 
@@ -613,7 +649,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[{mode}] scanned {stats.archives_scanned} MHGU arcs | "
             f"matched {stats.archives_matched} | wrote {stats.archives_written} partial arcs | "
             f"{stats.gmd_entries_copied} arc GMD | {stats.loose_gmd_copied} loose GMD | "
-            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | "
+            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | {stats.gui_entries_copied} arc GUI | {stats.loose_gui_copied} loose GUI | "
             f"{len(stats.unmatched_gu_gmd)} GU-only GMD fallbacks"
         )
         if not args.dry_run:

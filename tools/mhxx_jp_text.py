@@ -78,6 +78,9 @@ GMD_TYPE_HASH = 0x242BB29A
 # expects to find by name — replacing them crashes with a null deref at lr=0x00c3450c.
 # Keep MHGU's .gui frame in those cases; all text drawn inside stays Japanese.
 GUI_MAX_GU_SIZE_DELTA = 512
+# MHXX window_notice has slightly tighter vertical padding / offset on 1-line
+# floating notice banners (e.g. Hunter Rank Up) than MHGU; keep MHGU's copy.
+SKIP_GUI_SUBSTRINGS = ("window_notice",)
 GUI_TEX_HINTS = ("gui/",)
 DIALOG_GUI_HINTS = (
     "window_dialog",
@@ -598,6 +601,8 @@ def build_japanese_mod(
                 elif kind == "font":
                     stats.font_entries_copied += 1
                 elif kind == "gui":
+                    if any(s in ge.name.lower() for s in SKIP_GUI_SUBSTRINGS):
+                        continue
                     if ge.size - len(jdata) > GUI_MAX_GU_SIZE_DELTA:
                         continue
                     stats.gui_entries_copied += 1

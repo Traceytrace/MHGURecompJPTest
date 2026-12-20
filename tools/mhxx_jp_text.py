@@ -197,6 +197,9 @@ def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: st
         raise FileNotFoundError(f"Keys file not found: {keys_path}")
 
     tool_name, tool_exe = find_extractor()
+    nsp_path = nsp_path.resolve()
+    keys_path = keys_path.resolve()
+    work_dir = work_dir.resolve()
     pfs_dir = work_dir / f"{label}_pfs0"
     romfs_dir = work_dir / f"{label}_romfs"
     pfs_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +210,11 @@ def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: st
         cmd = [tool_exe, "-k", str(keys_path), "-x", "/", str(pfs_dir), str(nsp_path)]
     else:
         cmd = [tool_exe, "-k", str(keys_path), "-t", "pfs0", f"--pfs0dir={pfs_dir}", str(nsp_path)]
-    subprocess.run(cmd, check=True)
+    keys_dir = keys_path.resolve().parent
+    title_keys = keys_dir / "title.keys"
+    if title_keys.is_file():
+        print(f"[extract] using title.keys from {title_keys}")
+    subprocess.run(cmd, check=True, cwd=str(keys_dir))
 
     ncas = sorted(pfs_dir.glob("*.nca"), key=lambda p: p.stat().st_size, reverse=True)
     if not ncas:
@@ -215,35 +222,60 @@ def extract_nsp_romfs(nsp_path: Path, keys_path: Path, work_dir: Path, label: st
 
     # Pick up any ES Ticket (.tik) inside the NSP for titlekey-encrypted eShop NCAs.
     tik_files = sorted(pfs_dir.glob("*.tik"))
-    tik_args: List[str] = []
+    tik_arg_sets: List[List[str]] = [[]]
     if tool_name == "nstool" and tik_files:
         tik_data = tik_files[0].read_bytes()
-        # Standard Switch common ES Ticket v2 layout: signature type u32 + sig, RightsId/titlekey.
         if len(tik_data) >= 0x2B0:
             rights_id = tik_data[0x2A0:0x2B0].hex()
             enc_titlekey = tik_data[0x180:0x190].hex()
-            tkeys_file = work_dir / f"{label}_title.keys"
-            tkeys_file.write_text(f"{rights_id} = {enc_titlekey}\n", encoding="utf-8")
-            tik_args = ["--titlekey", enc_titlekey]
             print(f"[extract] found ticket {tik_files[0].name} (rights_id={rights_id})")
+            # Prefer without --titlekey for cartridge/standard NCAs, or with --titlekey for eShop NCAs.
+            tik_arg_sets = [["--titlekey", enc_titlekey], []]
 
-    # Try largest NCAs first (Program NCA holds RomFS).
+    def _find_extracted_romfs(root: Path) -> Optional[Path]:
+        if (root / "nativeNX").is_dir():
+            return root
+        for child in root.iterdir():
+            if child.is_dir() and (child / "nativeNX").is_dir():
+                return child
+        return None
+
+    # nstool v1.9.2 mounts Program NCA partitions by numeric index (/0/ code, /1/ romfs, /2/ logo).
+    # Also try named paths (/data/, /romfs/) as fallbacks for other nstool builds.
+    nstool_vpaths = ["/1/", "/data/", "/romfs/"]
+
+    # Try largest NCAs first (Program NCA holds RomFS); skip tiny meta/control NCAs.
     for nca in ncas:
         if nca.name.endswith(".cnmt.nca"):
             continue
-        print(f"[extract] trying NCA {nca.name} ({nca.stat().st_size / (1024**3):.2f} GiB)")
+        size_mb = nca.stat().st_size / (1024 ** 2)
+        if label == "base" and size_mb < 100:
+            continue
+        print(f"[extract] trying NCA {nca.name} ({size_mb / 1024:.2f} GiB)")
         if tool_name == "nstool":
-            cmd = [tool_exe, "-k", str(keys_path)] + tik_args + ["-x", "/data/", str(romfs_dir), str(nca)]
+            for tik_args in tik_arg_sets:
+                for vpath in nstool_vpaths:
+                    cmd = [tool_exe, "-k", str(keys_path)] + tik_args + ["-x", vpath, str(romfs_dir), str(nca)]
+                    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(keys_dir))
+                    found = _find_extracted_romfs(romfs_dir)
+                    if res.returncode == 0 and found is not None:
+                        print(f"[extract] extracted RomFS from {nca.name} ({vpath}) -> {found}")
+                        return found
+                    err_txt = (res.stderr or res.stdout).decode("utf-8", "replace").strip()
+                    if err_txt:
+                        last_lines = "\n".join(err_txt.splitlines()[-4:])
+                        print(f"[extract] {nca.name} ({vpath}) did not yield nativeNX (rc={res.returncode}):\n{last_lines}")
         else:
             cmd = [tool_exe, "-k", str(keys_path), "-t", "nca", f"--romfsdir={romfs_dir}", str(nca)]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if res.returncode == 0 and any(romfs_dir.iterdir()):
-            print(f"[extract] extracted RomFS from {nca.name} -> {romfs_dir}")
-            return romfs_dir
-        err_txt = (res.stderr or res.stdout).decode("utf-8", "replace").strip()
-        if err_txt:
-            last_lines = "\n".join(err_txt.splitlines()[-6:])
-            print(f"[extract] {nca.name} failed (rc={res.returncode}):\n{last_lines}")
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(keys_dir))
+            found = _find_extracted_romfs(romfs_dir)
+            if res.returncode == 0 and found is not None:
+                print(f"[extract] extracted RomFS from {nca.name} -> {found}")
+                return found
+            err_txt = (res.stderr or res.stdout).decode("utf-8", "replace").strip()
+            if err_txt:
+                last_lines = "\n".join(err_txt.splitlines()[-6:])
+                print(f"[extract] {nca.name} failed (rc={res.returncode}):\n{last_lines}")
 
     raise RuntimeError(f"Could not extract RomFS from any NCA inside {nsp_path}")
 

@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev \
-            libcurl4-openssl-dev curl jq \
+            libcurl4-openssl-dev curl jq unzip \
             libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdbus-1-dev \
             libdrm-dev libgbm-dev libegl-dev libgl-dev libasound2-dev libpulse-dev libudev-dev
@@ -46,13 +46,22 @@ jobs:
           echo "Downloading $URL"
           curl -fsSL "$URL" -o /tmp/upstream.tar.gz
           tar -xzf /tmp/upstream.tar.gz -C /tmp/upstream
-          # Handle both flat archives and archives with a single top-level folder
           if [ -f /tmp/upstream/mhgurecomp ]; then
             cp -a /tmp/upstream/. dist/
           else
             SUB=$(find /tmp/upstream -maxdepth 2 -name mhgurecomp -printf '%h\n' | head -n 1)
             cp -a "$SUB"/. dist/
           fi
+
+      - name: Fetch bundled nstool for NSP extraction
+        run: |
+          mkdir -p dist/tools /tmp/nstool
+          curl -fsSL https://github.com/jakcron/nstool/releases/download/v1.9.2/nstool-v1.9.2-ubuntu_x86_64.zip \
+            -o /tmp/nstool.zip
+          unzip -o /tmp/nstool.zip -d /tmp/nstool
+          NSTOOL_BIN=$(find /tmp/nstool -type f -name nstool | head -n 1)
+          cp "$NSTOOL_BIN" dist/tools/nstool
+          chmod +x dist/tools/nstool
 
       - name: Build mhgurecomp-updater and overlay JP tools
         run: |
@@ -63,7 +72,7 @@ jobs:
             -o dist/mhgurecomp-updater \
             $(pkg-config --cflags --libs sdl3) -lz -ldl -lm
           cp tools/mhxx_jp_text.py tools/mtarc.py dist/tools/
-          chmod +x dist/mhgurecomp dist/mhgurecomp-updater dist/tools/mhxx_jp_text.py
+          chmod +x dist/mhgurecomp dist/mhgurecomp-updater dist/tools/mhxx_jp_text.py dist/tools/nstool
 
       - name: Package full Linux tar.gz
         run: |

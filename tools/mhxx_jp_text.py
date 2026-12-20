@@ -72,11 +72,12 @@ TEX_MAGIC = b"TEX\0"
 # table\itemCategoryTypeData, otomo\support\spt_act_base, etc.) can also begin
 # with GMD\0 magic and must never be copied over MHGU data tables.
 GMD_TYPE_HASH = 0x242BB29A
-# MHXX's shop_preview .gui (36,848B) is 25% smaller than MHGU's (49,176B) and
-# crashes the smithy weapon list (guest crash in __tree_balance_after_insert).
-# Skip only shop_preview so all other shop_ .gui layouts and all EqShop/ItemShop/LbShop
-# .gmd text tables in eng/arc/village/common_eng.arc stay Japanese.
-COMMON_ENG_SKIP_SUBSTRINGS = ("shop_preview",)
+# When MHGU's compiled .gui is > 512 bytes larger than MHXX's raw .gui, MHGU added
+# Switch-specific UI nodes (e.g. LR/ZLZR prompts in shop_preview, hud1_item, hud_ny1,
+# custom_panel, shop_cmn_win, menu_guide, employ, menu_down, etc.) that MHGU's code
+# expects to find by name — replacing them crashes with a null deref at lr=0x00c3450c.
+# Keep MHGU's .gui frame in those cases; all text drawn inside stays Japanese.
+GUI_MAX_GU_SIZE_DELTA = 512
 GUI_TEX_HINTS = ("gui/",)
 DIALOG_GUI_HINTS = (
     "window_dialog",
@@ -576,12 +577,8 @@ def build_japanese_mod(
             out_entries: List[Tuple[str, int, bytes]] = []
             missed_gmd_entries: List[ArcEntry] = []
             rel_gu = gu_arc_path.relative_to(mhgu_native).as_posix()
-            is_common_eng = rel_gu.lower().endswith("eng/arc/village/common_eng.arc")
-
             for ge in gu_arc.entries:
                 if is_other_eu_lang(ge.name):
-                    continue
-                if is_common_eng and any(h in ge.name.lower() for h in COMMON_ENG_SKIP_SUBSTRINGS):
                     continue
                 ekey = canonicalize_lang_key(ge.name)
                 matched = jp_entries.get(ekey)
@@ -601,6 +598,8 @@ def build_japanese_mod(
                 elif kind == "font":
                     stats.font_entries_copied += 1
                 elif kind == "gui":
+                    if ge.size - len(jdata) > GUI_MAX_GU_SIZE_DELTA:
+                        continue
                     stats.gui_entries_copied += 1
                 elif kind == "gui_tex":
                     stats.gui_tex_entries_copied += 1

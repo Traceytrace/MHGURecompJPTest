@@ -176,7 +176,7 @@ def is_text_or_font(entry_name: str, payload: bytes, include_fonts: bool) -> Opt
         if magic == GFD_MAGIC:
             return "font"
         lower = entry_name.replace("\\", "/").lower()
-        if any(hint in lower for hint in FONT_NAME_HINTS) and magic in (b"TEX\0", b"GFD\0", b"GMD\0"):
+        if any(hint in lower for hint in FONT_NAME_HINTS) and "button_" not in lower:
             return "font"
     return None
 
@@ -453,13 +453,18 @@ def build_japanese_mod(
             shutil.copy2(jp_path, dest)
 
     if include_fonts:
-        mhxx_loose_gfd = index_loose_files(mhxx_native, (".gfd",))
-        mhgu_loose_gfd = index_loose_files(mhgu_native, (".gfd",))
-        for key, gu_path in sorted(mhgu_loose_gfd.items()):
-            jp_path = mhxx_loose_gfd.get(key)
+        mhxx_loose_fonts = index_loose_files(mhxx_native, (".gfd", ".tex"))
+        mhgu_loose_fonts = index_loose_files(mhgu_native, (".gfd", ".tex"))
+        for key, gu_path in sorted(mhgu_loose_fonts.items()):
+            rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+            low = rel_gu.lower()
+            if gu_path.suffix.lower() == ".tex" and (
+                not any(h in low for h in FONT_NAME_HINTS) or "button_" in low
+            ):
+                continue
+            jp_path = mhxx_loose_fonts.get(key)
             if jp_path is None:
                 continue
-            rel_gu = gu_path.relative_to(mhgu_native).as_posix()
             stats.loose_font_copied += 1
             if not dry_run:
                 dest = loose_root / rel_gu

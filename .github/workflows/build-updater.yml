@@ -20,24 +20,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev \
+            libcurl4-openssl-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxkbcommon-dev libwayland-dev libdbus-1-dev libdrm-dev libgbm-dev libegl-dev \
             libgl-dev libasound2-dev libpulse-dev libudev-dev
 
-      - name: Install SDL3
+      - name: Install SDL3 3.4.18
         run: |
-          if pkg-config --exists sdl3; then
-            echo "SDL3 already installed"
-          else
-            git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git /tmp/SDL
-            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=/usr/local \
-              -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF
-            cmake --build /tmp/SDL/build
-            sudo cmake --install /tmp/SDL/build
-            sudo ldconfig
-          fi
+          git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git /tmp/SDL
+          cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build /tmp/SDL/build
+          sudo cmake --install /tmp/SDL/build
+          sudo ldconfig
 
       - name: Build mhgurecomp-updater
         run: |

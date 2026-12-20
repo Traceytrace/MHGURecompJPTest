@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev \
-            libcurl4-openssl-dev \
+            libcurl4-openssl-dev curl jq \
             libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdbus-1-dev \
             libdrm-dev libgbm-dev libegl-dev libgl-dev libasound2-dev libpulse-dev libudev-dev
@@ -37,7 +37,24 @@ jobs:
           sudo cmake --install /tmp/SDL/build
           sudo ldconfig
 
-      - name: Build mhgurecomp-updater
+      - name: Fetch latest upstream Linux-MHGURecomp release
+        run: |
+          mkdir -p /tmp/upstream dist
+          URL=$(curl -fsSL https://api.github.com/repos/morerokk/MHGURecomp/releases/latest \
+            | jq -r '.assets[] | select(.name | startswith("Linux-MHGURecomp.") and endswith(".tar.gz")) | .browser_download_url' \
+            | head -n 1)
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o /tmp/upstream.tar.gz
+          tar -xzf /tmp/upstream.tar.gz -C /tmp/upstream
+          # Handle both flat archives and archives with a single top-level folder
+          if [ -f /tmp/upstream/mhgurecomp ]; then
+            cp -a /tmp/upstream/. dist/
+          else
+            SUB=$(find /tmp/upstream -maxdepth 2 -name mhgurecomp -printf '%h\n' | head -n 1)
+            cp -a "$SUB"/. dist/
+          fi
+
+      - name: Build mhgurecomp-updater and overlay JP tools
         run: |
           mkdir -p dist/tools
           VERSION="${GITHUB_REF_NAME:-dev}"
@@ -46,21 +63,24 @@ jobs:
             -o dist/mhgurecomp-updater \
             $(pkg-config --cflags --libs sdl3) -lz -ldl -lm
           cp tools/mhxx_jp_text.py tools/mtarc.py dist/tools/
-          chmod +x dist/mhgurecomp-updater dist/tools/mhxx_jp_text.py
+          chmod +x dist/mhgurecomp dist/mhgurecomp-updater dist/tools/mhxx_jp_text.py
 
-      - name: Package tar.gz
+      - name: Package full Linux tar.gz
         run: |
-          tar -czf MHGURecomp-JP-updater-linux-x86_64.tar.gz -C dist .
-          ls -lh MHGURecomp-JP-updater-linux-x86_64.tar.gz
+          TAG="${GITHUB_REF_NAME:-dev}"
+          NAME="Linux-MHGURecomp-JP.${TAG}.tar.gz"
+          tar -czf "$NAME" -C dist .
+          echo "ARCHIVE_NAME=$NAME" >> "$GITHUB_ENV"
+          ls -lh "$NAME"
 
       - name: Upload tar.gz artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MHGURecomp-JP-updater-linux-x86_64
-          path: MHGURecomp-JP-updater-linux-x86_64.tar.gz
+          name: Linux-MHGURecomp-JP
+          path: ${{ env.ARCHIVE_NAME }}
 
       - name: Attach tar.gz to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: MHGURecomp-JP-updater-linux-x86_64.tar.gz
+          files: ${{ env.ARCHIVE_NAME }}

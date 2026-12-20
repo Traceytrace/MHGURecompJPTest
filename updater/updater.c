@@ -276,6 +276,25 @@ static bool jp_menu_flag;
 static char mhxx_nsp_path[1100], mhxx_update_nsp_path[1100], mhxx_keys_path[1100];
 static char jp_error[300], jp_picked[1100];
 static SDL_AtomicInt jp_dialog_done;  // 0 waiting, 1 picked, 2 cancelled/error
+static int jp_dialog_kind;            // 1 picking MHXX .nsp, 2 picking prod.keys
+
+static bool jp_should_auto_prompt(void) {
+    char romfs[1100], mod_on[1100], mod_off[1100];
+    path(romfs, sizeof romfs, "data/romfs");
+    path(mod_on, sizeof mod_on, "mods/MHXX-Japanese/manifest.json");
+    path(mod_off, sizeof mod_off, "mods/_MHXX-Japanese");
+    return exists(romfs) && !exists(mod_on) && !exists(mod_off);
+}
+
+static bool jp_find_default_keys(char *out, size_t outsz) {
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home) home = getenv("USERPROFILE");
+#endif
+    if (!home || !*home) return false;
+    snprintf(out, outsz, "%s/.switch/prod.keys", home);
+    return exists(out);
+}
 static SDL_Thread *jp_thread;
 
 static bool jp_mod_enabled(void) {
@@ -865,8 +884,10 @@ static int draw(SDL_Renderer *rd, int st, const Button *b, int nb) {
         break;
     case ST_FAILED: snprintf(msg, sizeof msg, "The update was not installed: %s", failure); break;
     case ST_JP_MENU:
-        snprintf(msg, sizeof msg, "Game text: %s. Select an MHXX .nsp to pull Japanese text and fonts into mods/MHXX-Japanese.",
-                 jp_mod_enabled() ? "Japanese (MHXX)" : "English (default)");
+        if (jp_mod_enabled())
+            snprintf(msg, sizeof msg, "Game text: Japanese (MHXX). Pick a new MHXX .nsp or switch back to English.");
+        else
+            snprintf(msg, sizeof msg, "No Japanese text installed yet. Pick your MHXX .nsp (and prod.keys if needed), or start in English.");
         break;
     case ST_JP_EXTRACTING:
         snprintf(msg, sizeof msg, "Extracting Japanese text from MHXX NSP... This can take a few minutes.");
@@ -1062,10 +1083,26 @@ static bool run_window(SDL_Thread *th) {
         }
         if (SDL_GetAtomicInt(&jp_dialog_done) == 1) {
             SDL_SetAtomicInt(&jp_dialog_done, 0);
+            char picked_local[1100];
             SDL_LockMutex(lock);
-            snprintf(mhxx_nsp_path, sizeof mhxx_nsp_path, "%s", jp_picked);
+            snprintf(picked_local, sizeof picked_local, "%s", jp_picked);
             jp_picked[0] = 0;
             SDL_UnlockMutex(lock);
+            if (jp_dialog_kind == 1) {
+                snprintf(mhxx_nsp_path, sizeof mhxx_nsp_path, "%s", picked_local);
+                char def_keys[1100];
+                if (!mhxx_keys_path[0] && jp_find_default_keys(def_keys, sizeof def_keys)) {
+                    snprintf(mhxx_keys_path, sizeof mhxx_keys_path, "%s", def_keys);
+                } else if (!mhxx_keys_path[0]) {
+                    jp_dialog_kind = 2;
+                    static const SDL_DialogFileFilter kfilters[] = {{"Switch prod.keys", "keys"}};
+                    SDL_ShowOpenFileDialog(on_nsp_picked, NULL, win, kfilters, 1, NULL, false);
+                    continue;
+                }
+            } else if (jp_dialog_kind == 2) {
+                snprintf(mhxx_keys_path, sizeof mhxx_keys_path, "%s", picked_local);
+            }
+            jp_dialog_kind = 0;
             if (jp_thread) { SDL_WaitThread(jp_thread, NULL); jp_thread = NULL; }
             set_state(ST_JP_EXTRACTING);
             jp_thread = SDL_CreateThread(jp_worker, "jp_extract", NULL);
@@ -1078,8 +1115,10 @@ static bool run_window(SDL_Thread *th) {
             continue;
         } else if (SDL_GetAtomicInt(&jp_dialog_done) == 2) {
             SDL_SetAtomicInt(&jp_dialog_done, 0);
+            jp_dialog_kind = 0;
         }
         if (action == 11 && st == ST_JP_MENU) {
+            jp_dialog_kind = 1;
             static const SDL_DialogFileFilter filters[] = {{"Switch NSP", "nsp"}};
             SDL_ShowOpenFileDialog(on_nsp_picked, NULL, win, filters, 1, NULL, false);
             continue;
@@ -1223,7 +1262,7 @@ int main(int argc, char **argv) {
         set_state(ST_JP_EXTRACTING);
         jp_thread = SDL_CreateThread(jp_worker, "jp_extract", NULL);
         run_window(NULL);
-    } else if (!closed && jp_menu_flag) {
+    } else if (!closed && (jp_menu_flag || jp_should_auto_prompt())) {
         set_state(ST_JP_MENU);
         run_window(NULL);
     }

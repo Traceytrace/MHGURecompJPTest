@@ -72,12 +72,15 @@ TEX_MAGIC = b"TEX\0"
 # table\itemCategoryTypeData, otomo\support\spt_act_base, etc.) can also begin
 # with GMD\0 magic and must never be copied over MHGU data tables.
 GMD_TYPE_HASH = 0x242BB29A
-# When MHGU's compiled .gui is > 512 bytes larger than MHXX's raw .gui, MHGU added
-# Switch-specific UI nodes (e.g. LR/ZLZR prompts in shop_preview, hud1_item, hud_ny1,
-# custom_panel, shop_cmn_win, menu_guide, employ, menu_down, etc.) that MHGU's code
-# expects to find by name — replacing them crashes with a null deref at lr=0x00c3450c.
-# Keep MHGU's .gui frame in those cases; all text drawn inside stays Japanese.
-GUI_MAX_GU_SIZE_DELTA = 512
+# Confirmed MHGU-crashing .gui basenames kept untouched from MHGU.
+GUI_CONFIRMED_CRASH = {
+    "shop_preview",
+    "hud1_item",
+    "hud_ny1",
+    "custom_panel",
+}
+# Substrings indicating MHGU-exclusive Switch control nodes inside a .gui file.
+SWITCH_NODE_MARKERS = ("zlzr", "_lr", "hd_custom_pnl2", "hd_hunt_")
 # MHXX window_notice has slightly tighter vertical padding / offset on 1-line
 # floating notice banners (e.g. Hunter Rank Up) than MHGU; keep MHGU's copy.
 SKIP_GUI_SUBSTRINGS = ("window_notice",)
@@ -99,9 +102,41 @@ SIZE_MASK = 0x1FFFFFFF
 LANG_DIR_RE = re.compile(r"(^|/)(?:jpn|eng|jp|en|loc)/", re.IGNORECASE)
 LANG_SUFFIX_RE = re.compile(r"_(?:jpn|eng|jp|en)(?=$|[/.])", re.IGNORECASE)
 OTHER_LANG_RE = re.compile(r"(?:^|/)(?:fre|ger|ita|spa|kor|cht|chs|cht2|chs2)/|_(?:fre|ger|ita|spa|kor|cht|chs)(?=$|[/.])", re.IGNORECASE)
+_GUI_IDENT_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]{3,}")
 
 # Fallback resource type hashes only when checking names if magic is wrapped.
 FONT_NAME_HINTS = ("font", "fnt", "gfd")
+
+
+def _gui_base_name(entry_name: str) -> str:
+    name = entry_name.replace("\\", "/").lower().split("/")[-1]
+    if name.endswith(".gui"):
+        name = name[:-4]
+    return name
+
+
+def extract_gui_strings(blob: bytes) -> set[str]:
+    """Extract ASCII identifier strings from an MT Framework .gui binary."""
+    return {
+        m.decode("ascii")
+        for m in _GUI_IDENT_RE.findall(blob)
+        if not m.startswith(b"GUI")
+    }
+
+
+def should_skip_gui(name: str, gu_blob: bytes, jp_blob: bytes) -> Tuple[bool, List[str]]:
+    """Return (skip, reasons) if MHGU's .gui should be preserved instead of replaced."""
+    low = name.replace("\\", "/").lower()
+    if any(s in low for s in SKIP_GUI_SUBSTRINGS):
+        return True, ["skip_substring"]
+    if _gui_base_name(name) in GUI_CONFIRMED_CRASH:
+        return True, ["confirmed_crasher"]
+
+    extra = sorted(extract_gui_strings(gu_blob) - extract_gui_strings(jp_blob))
+    switch_hits = [
+        s for s in extra if any(tok in s.lower() for tok in SWITCH_NODE_MARKERS)
+    ]
+    return bool(switch_hits), switch_hits
 
 
 @dataclass
@@ -227,8 +262,6 @@ def is_text_or_font(
         if magic == TEX_MAGIC and any(hint in lower for hint in GUI_TEX_HINTS):
             return "gui_tex"
     return None
-
-
 
 
 def rewrite_gui_add_eng(data: bytes, prefix: bytes = b"eng\\") -> bytes:
@@ -481,11 +514,13 @@ class BuildStats:
     gmd_entries_copied: int = 0
     font_entries_copied: int = 0
     gui_entries_copied: int = 0
+    gui_entries_skipped: int = 0
     gui_tex_entries_copied: int = 0
     loose_gmd_copied: int = 0
     loose_font_copied: int = 0
     loose_gui_copied: int = 0
     loose_gui_tex_copied: int = 0
+    skipped_gui: List[str] = field(default_factory=list)
     unmatched_gu_gmd: List[str] = field(default_factory=list)
     output_arcs: List[str] = field(default_factory=list)
 
@@ -601,9 +636,17 @@ def build_japanese_mod(
                 elif kind == "font":
                     stats.font_entries_copied += 1
                 elif kind == "gui":
-                    if any(s in ge.name.lower() for s in SKIP_GUI_SUBSTRINGS):
+                    try:
+                        gu_data = gu_arc.read_entry(ge)
+                    except (OSError, zlib.error):
+                        stats.gui_entries_skipped += 1
+                        stats.skipped_gui.append(f"{rel_gu}::{ge.name} [read_error]")
                         continue
-                    if ge.size - len(jdata) > GUI_MAX_GU_SIZE_DELTA:
+                    skip, reasons = should_skip_gui(ge.name, gu_data, jdata)
+                    if skip:
+                        stats.gui_entries_skipped += 1
+                        stats.skipped_gui.append(f"{rel_gu}::{ge.name} {reasons}")
+                        print(f"[skip gui] {rel_gu}::{ge.name} -> {reasons}", flush=True)
                         continue
                     stats.gui_entries_copied += 1
                 elif kind == "gui_tex":
@@ -747,12 +790,20 @@ def build_japanese_mod(
             if jp_path is None:
                 continue
             rel_gu = gu_path.relative_to(mhgu_native).as_posix()
+            gu_data = gu_path.read_bytes()
+            jp_data = jp_path.read_bytes()
+            skip, reasons = should_skip_gui(rel_gu, gu_data, jp_data)
+            if skip:
+                stats.gui_entries_skipped += 1
+                stats.skipped_gui.append(f"{rel_gu} {reasons}")
+                print(f"[skip gui] {rel_gu} -> {reasons}", flush=True)
+                continue
             stats.loose_gui_copied += 1
             if not dry_run:
                 dest = loose_root / rel_gu
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if rel_gu.lower().startswith("eng/") and rel_gu.lower().endswith(".gui"):
-                    dest.write_bytes(rewrite_gui_add_eng(jp_path.read_bytes(), b"eng\\"))
+                    dest.write_bytes(rewrite_gui_add_eng(jp_data, b"eng\\"))
                 else:
                     shutil.copy2(jp_path, dest)
         mhxx_loose_ui_tex = mhxx_buckets[".tex"]
@@ -786,11 +837,13 @@ def build_japanese_mod(
             "gmd_entries_copied": stats.gmd_entries_copied,
             "font_entries_copied": stats.font_entries_copied,
             "gui_entries_copied": stats.gui_entries_copied,
+            "gui_entries_skipped": stats.gui_entries_skipped,
             "gui_tex_entries_copied": stats.gui_tex_entries_copied,
             "loose_gmd_copied": stats.loose_gmd_copied,
             "loose_font_copied": stats.loose_font_copied,
             "loose_gui_copied": stats.loose_gui_copied,
             "loose_gui_tex_copied": stats.loose_gui_tex_copied,
+            "skipped_gui": stats.skipped_gui,
             "unmatched_gu_gmd_count": len(stats.unmatched_gu_gmd),
             "unmatched_gu_gmd": stats.unmatched_gu_gmd,
             "output_arcs": stats.output_arcs,
@@ -883,7 +936,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[{mode}] scanned {stats.archives_scanned} MHGU arcs | "
             f"matched {stats.archives_matched} | wrote {stats.archives_written} partial arcs | "
             f"{stats.gmd_entries_copied} arc GMD | {stats.loose_gmd_copied} loose GMD | "
-            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | {stats.gui_entries_copied} arc GUI | {stats.loose_gui_copied} loose GUI | {stats.gui_tex_entries_copied} arc GUI tex | {stats.loose_gui_tex_copied} loose GUI tex | "
+            f"{stats.font_entries_copied} arc font | {stats.loose_font_copied} loose font | "
+            f"{stats.gui_entries_copied} arc GUI | {stats.loose_gui_copied} loose GUI | "
+            f"{stats.gui_entries_skipped} skipped GUI | "
+            f"{stats.gui_tex_entries_copied} arc GUI tex | {stats.loose_gui_tex_copied} loose GUI tex | "
             f"{len(stats.unmatched_gu_gmd)} GU-only GMD fallbacks"
         )
         if not args.dry_run:

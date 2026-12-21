@@ -79,6 +79,10 @@ GUI_CONFIRMED_CRASH = {
     "hud_ny1",
     "custom_panel",
 }
+# .gui basenames to force-include from MHXX even if they hit SWITCH_NODE_MARKERS.
+GUI_FORCE_INCLUDE = {
+    "employ",
+}
 # Substrings indicating MHGU-exclusive Switch control nodes inside a .gui file.
 SWITCH_NODE_MARKERS = ("zlzr", "_lr", "hd_custom_pnl2", "hd_hunt_")
 # MHXX window_notice has slightly tighter vertical padding / offset on 1-line
@@ -126,6 +130,8 @@ def extract_gui_strings(blob: bytes) -> set[str]:
 
 def should_skip_gui(name: str, gu_blob: bytes, jp_blob: bytes) -> Tuple[bool, List[str]]:
     """Return (skip, reasons) if MHGU's .gui should be preserved instead of replaced."""
+    if _gui_base_name(name) in GUI_FORCE_INCLUDE:
+        return False, []
     low = name.replace("\\", "/").lower()
     if any(s in low for s in SKIP_GUI_SUBSTRINGS):
         return True, ["skip_substring"]
